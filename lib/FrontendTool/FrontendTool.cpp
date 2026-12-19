@@ -2037,6 +2037,8 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
 /// written, so freeing what it built is wasted time.
 static bool warmChildProcess = false;
 
+namespace swift { void primeWarmLinkLibraries(ModuleDecl *M); }
+
 static void freeASTContextIfPossible(CompilerInstance &Instance) {
   if (warmChildProcess)
     return;
@@ -3077,6 +3079,8 @@ int swift::performFrontend(ArrayRef<const char *> Args,
         runSILLoweringPasses(*SM);
       }
     }
+    if (warmDecls && !::getenv("SWIFT_WARM_NO_LINKLIBS"))
+      primeWarmLinkLibraries(Instance->getMainModule());
     std::string warmCwd;
     if (runWarmDaemon(warmSocket, Args, warmArgStorage, warmCwd) != 0) {
       Instance->getDiags().diagnose(SourceLoc(), diag::error_open_input_file,

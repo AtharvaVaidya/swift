@@ -1733,15 +1733,34 @@ void IRGenModule::addLinkLibrary(const LinkLibrary &linkLib) {
   }
 }
 
+/// A warm daemon (SWIFT_WARM_SOCKET) collects a module's link libraries once,
+/// before it forks, so each request does not walk every import again.
+static ModuleDecl *warmLinkLibrariesModule = nullptr;
+static std::vector<LinkLibrary> *warmLinkLibraries = nullptr;
+
+namespace swift {
+void primeWarmLinkLibraries(ModuleDecl *M) {
+  auto *libs = new std::vector<LinkLibrary>();
+  M->collectLinkLibraries([libs](LinkLibrary lib) { libs->push_back(lib); });
+  warmLinkLibraries = libs;
+  warmLinkLibrariesModule = M;
+}
+} // namespace swift
+
 void IRGenModule::addLinkLibraries() {
   auto registerLinkLibrary = [this](const LinkLibrary &ll) {
     this->addLinkLibrary(ll);
   };
 
-  getSwiftModule()->collectLinkLibraries(
-    [registerLinkLibrary](LinkLibrary linkLib) {
-      registerLinkLibrary(linkLib);
-    });
+  if (warmLinkLibraries && warmLinkLibrariesModule == getSwiftModule()) {
+    for (auto &lib : *warmLinkLibraries)
+      registerLinkLibrary(lib);
+  } else {
+    getSwiftModule()->collectLinkLibraries(
+      [registerLinkLibrary](LinkLibrary linkLib) {
+        registerLinkLibrary(linkLib);
+      });
+  }
 
   if (ObjCInterop)
     registerLinkLibrary(
