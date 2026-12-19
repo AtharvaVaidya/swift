@@ -258,11 +258,126 @@ static bool isCodeCompletionTypeVar(Type type) {
   return false;
 }
 
+/// Whether a function type can conform to \p proto.
+static bool canFunctionTypeConformTo(ProtocolDecl *proto) {
+  if (auto kind = proto->getKnownProtocolKind()) {
+    switch (*kind) {
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Sendable:
+    case KnownProtocolKind::SendableMetatype:
+    case KnownProtocolKind::BitwiseCopyable:
+      return true;
+    default:
+      break;
+    }
+  }
+  return false;
+}
+
+/// Whether \p type, an interface type of a declaration with signature
+/// \p sig, can never be replaced by a function type.
+static bool cannotBeFunctionType(Type type, GenericSignature sig) {
+  if (!sig || !type->isTypeParameter() || !sig->isValidTypeParameter(type))
+    return false;
+  for (auto *proto : sig->getRequiredProtocols(type)) {
+    if (!canFunctionTypeConformTo(proto))
+      return true;
+  }
+  return false;
+}
+
+/// Whether \p type, an interface type of a declaration with signature
+/// \p sig, can never be a tuple type, including the empty tuple.
+static bool cannotBeTupleType(ASTContext &ctx, Type type,
+                              GenericSignature sig) {
+  if (auto *nominal = type->getAnyNominal()) {
+    if (isa<StructDecl>(nominal) || isa<EnumDecl>(nominal) ||
+        isa<ClassDecl>(nominal))
+      return !type->isExistentialType();
+    return false;
+  }
+  if (!sig || !type->isTypeParameter() || !sig->isValidTypeParameter(type))
+    return false;
+  auto *tupleDecl = ctx.getBuiltinTupleDecl();
+  for (auto *proto : sig->getRequiredProtocols(type)) {
+    SmallVector<ProtocolConformance *, 2> conformances;
+    if (!tupleDecl->lookupConformance(proto, conformances))
+      return true;
+  }
+  return false;
+}
+
+/// Whether the closure \p arg, if it is one, could be passed as an argument
+/// to \p param, judging by its explicit parameter list alone. Only returns
+/// false when type checking the closure against the parameter would fail
+/// whatever the type variables are bound to.
+static bool isClosureArgumentCompatible(ASTContext &ctx, Expr *arg,
+                                        const AnyFunctionType::Param &param,
+                                        GenericSignature sig) {
+  if (!arg)
+    return true;
+  arg = arg->getSemanticsProvidingExpr();
+  if (auto *captureList = dyn_cast<CaptureListExpr>(arg))
+    arg = captureList->getClosureBody();
+  auto *closure = dyn_cast<ClosureExpr>(arg);
+  // Anonymous closure parameters count up to the highest $N used, so they
+  // are matched by count just like explicit ones.
+  if (!closure || !closure->getParameters())
+    return true;
+  if (param.isAutoClosure() || param.isVariadic())
+    return true;
+
+  unsigned numClosureParams = closure->getParameters()->size();
+  Type paramType = param.getPlainType()->lookThroughAllOptionalTypes();
+
+  auto *fnType = paramType->getAs<AnyFunctionType>();
+  if (!fnType) {
+    // The closure's type is a function type, which the parameter type has
+    // to be able to become.
+    return !cannotBeFunctionType(paramType, sig);
+  }
+
+  auto fnParams = fnType->getParams();
+  for (const auto &fnParam : fnParams) {
+    if (fnParam.isVariadic() ||
+        fnParam.getPlainType()->is<PackExpansionType>())
+      return true;
+  }
+
+  unsigned numFnParams = fnParams.size();
+  if (numClosureParams == numFnParams || numClosureParams == 1)
+    return true;
+  // A closure that ignores or destructures arguments can only take a single
+  // argument of tuple type, including the empty tuple.
+  if (numFnParams != 1)
+    return false;
+  return !cannotBeTupleType(ctx, fnParams[0].getPlainType(), sig);
+}
+
+/// Whether the closure arguments bound by \p bindings can be passed to
+/// \p params.
+static bool areClosureArgumentsCompatible(
+    ASTContext &ctx, ArgumentList *argList, ArrayRef<ParamBinding> bindings,
+    ArrayRef<AnyFunctionType::Param> params, GenericSignature sig) {
+  for (auto paramIdx : indices(bindings)) {
+    for (auto argIdx : bindings[paramIdx]) {
+      if (argIdx >= argList->size())
+        return true;
+      if (!isClosureArgumentCompatible(ctx, argList->getExpr(argIdx),
+                                       params[paramIdx], sig))
+        return false;
+    }
+  }
+  return true;
+}
+
 static bool areConservativelyCompatibleArgumentLabels(
     ConstraintSystem &cs, OverloadChoice choice,
     SmallVectorImpl<FunctionType::Param> &args,
     MatchCallArgumentListener &listener,
-    std::optional<unsigned> unlabeledTrailingClosureArgIndex) {
+    std::optional<unsigned> unlabeledTrailingClosureArgIndex,
+    ArgumentList *argList = nullptr) {
   ValueDecl *decl = nullptr;
   switch (choice.getKind()) {
   case OverloadChoiceKind::Decl:
@@ -317,10 +432,28 @@ static bool areConservativelyCompatibleArgumentLabels(
   const auto &paramInfo = getCachedParameterListInfo(
       cs.getASTContext(), params, decl, hasAppliedSelf);
 
-  return matchCallArguments(args, params, paramInfo,
-                            unlabeledTrailingClosureArgIndex,
-                            /*allow fixes*/ false, listener, std::nullopt)
-      .has_value();
+  auto result = matchCallArguments(args, params, paramInfo,
+                                   unlabeledTrailingClosureArgIndex,
+                                   /*allow fixes*/ false, listener, std::nullopt);
+  if (!result)
+    return false;
+
+  // Without fixes, a closure argument whose explicit parameters cannot match
+  // its parameter makes the choice fail, so reject it now: closures are
+  // resolved late, after the solver has explored everything that follows.
+  if (argList && !cs.shouldAttemptFixes() && !cs.isForCodeCompletion() &&
+      params.size() == fnType->getNumParams()) {
+    auto sig = decl->getInnermostDeclContext()->getGenericSignatureOfContext();
+    auto &ctx = cs.getASTContext();
+    if (!areClosureArgumentsCompatible(ctx, argList, result->parameterBindings,
+                                       params, sig) &&
+        (!result->backwardParameterBindings ||
+         !areClosureArgumentsCompatible(ctx, argList,
+                                        *result->backwardParameterBindings,
+                                        params, sig)))
+      return false;
+  }
+  return true;
 }
 
 namespace {
@@ -465,7 +598,7 @@ retry_after_fail:
           auto labelsMatch = [&](MatchCallArgumentListener &listener) {
             if (areConservativelyCompatibleArgumentLabels(
                     *this, choice, argsWithLabels, listener,
-                    argList->getFirstTrailingClosureIndex()))
+                    argList->getFirstTrailingClosureIndex(), argList))
               return true;
 
             labelMismatch = true;
