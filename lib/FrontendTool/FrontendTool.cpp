@@ -2115,6 +2115,20 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
 /// declaration, so the running image keeps its copy, and IRGen/LLVM only see
 /// what changed. Private helpers stay when a kept function or a table uses
 /// them. The names reused are written to "<output>.reused".
+/// SWIFT_WARM_TIMES: milliseconds since the warm request reached the child,
+/// at each stage, on stderr.
+static std::chrono::steady_clock::time_point warmStart;
+static bool warmTimes = false;
+static void warmMark(const char *stage) {
+  if (!warmTimes)
+    return;
+  auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - warmStart)
+                .count();
+  llvm::errs() << "[time] " << llvm::format("%7.1f", ms) << " ms " << stage
+               << "\n";
+}
+
 static void applyReuseBaseline(SILModule &M, StringRef outputPath) {
   const char *baselinePath = ::getenv("SWIFT_REUSE_BASELINE");
   if (!baselinePath)
@@ -2460,8 +2474,11 @@ static bool performCompileStepsPostSILGen(
   if (Context.hadError())
     return !opts.AllowModuleWithCompilerErrors;
 
+  warmMark("SILGen and mandatory passes");
   runSILLoweringPasses(*SM);
+  warmMark("SIL lowering");
   applyReuseBaseline(*SM, PSPs.OutputFilename);
+  warmMark("reuse");
 
   // If we are asked to emit lowered SIL, dump it now and return.
   if (Action == FrontendOptions::ActionType::EmitLoweredSIL)
@@ -2536,6 +2553,7 @@ static bool performCompileStepsPostSILGen(
       HashGlobal, ParallelOutputFilenames, ParallelIROutputFilenames,
       IRGenOpts.DebugModuleSelfKey ? Instance.getCompilerBaseKey()
                                    : std::nullopt);
+  warmMark("IRGen");
 
   // Write extra LLVM IR output if requested
   if (IRModule && !PSPs.SupplementaryOutputs.LLVMIROutputPath.empty()) {
@@ -3030,9 +3048,14 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     if (edited.parseArgs(Args, Instance->getDiags(), nullptr, cwd,
                          MainExecutablePath))
       return finishDiagProcessing(1, /*verifierEnabled*/ false);
+    warmStart = std::chrono::steady_clock::now();
+    warmTimes = ::getenv("SWIFT_WARM_TIMES") != nullptr;
+    if (warmTimes)
+      std::atexit([] { warmMark("exit"); });
     if (warmDecls) {
       if (int code = Instance->applyWarmDeclEdit(edited))
         ::_exit(code);
+      warmMark("parse and type-check changed bodies");
     } else if (Instance->reloadInputsForWarmFork(edited)) {
       return finishDiagProcessing(1, /*verifierEnabled*/ false);
     }

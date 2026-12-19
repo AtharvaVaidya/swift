@@ -93,8 +93,16 @@ struct DependencyCollector {
         return Reference::tombstone();
       }
       static inline unsigned getHashValue(const Reference &Val) {
-        return llvm::hash_combine(Val.kind, Val.subject,
-                                  Val.name.getAsOpaquePointer());
+        // References are hashed very often while replaying cached requests,
+        // so mix the pointer bits directly instead of using hash_combine.
+        uint64_t h =
+            uint64_t(reinterpret_cast<uintptr_t>(Val.subject)) *
+                0x9E3779B97F4A7C15ULL ^
+            uint64_t(reinterpret_cast<uintptr_t>(
+                Val.name.getAsOpaquePointer())) *
+                0xC2B2AE3D27D4EB4FULL ^
+            uint64_t(Val.kind);
+        return unsigned(h ^ (h >> 32));
       }
       static bool isEqual(const Reference &LHS, const Reference &RHS) {
         return LHS.kind == RHS.kind && LHS.subject == RHS.subject &&

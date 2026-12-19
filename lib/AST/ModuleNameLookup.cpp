@@ -187,6 +187,48 @@ static bool hasFixedContents(const ModuleDecl *module) {
 
 /// When set (SWIFT_VERIFY_IMPORTED_LOOKUP_CACHE in the environment), every
 /// cache hit is recomputed and compared against the cached result.
+namespace {
+/// A memoized lookup into the imports of a file while request references
+/// are recorded for incremental builds. Besides the results, it remembers the
+/// references the lookup added to the active request, so a cached answer
+/// records exactly what evaluating the lookup again would have recorded.
+struct RecordedImportedLookup {
+  unsigned evaluations = 0;
+  bool stored = false;
+  std::vector<ValueDecl *> results;
+  std::vector<evaluator::DependencyCollector::Reference> refs;
+};
+} // end anonymous namespace
+
+static llvm::DenseMap<ImportCache::ImportedLookupKey, RecordedImportedLookup> &
+getRecordedImportedLookups(ASTContext &ctx) {
+  struct Cache {
+    ASTContext *ctx = nullptr;
+    llvm::DenseMap<ImportCache::ImportedLookupKey, RecordedImportedLookup> map;
+  };
+  static thread_local Cache cache;
+  if (cache.ctx != &ctx) {
+    cache.map.clear();
+    cache.ctx = &ctx;
+    ASTContext *registered = &ctx;
+    ctx.addCleanup([registered] {
+      if (cache.ctx == registered) {
+        cache.map.clear();
+        cache.ctx = nullptr;
+      }
+    });
+  }
+  return cache.map;
+}
+
+static bool sameReferences(
+    ArrayRef<evaluator::DependencyCollector::Reference> lhs,
+    ArrayRef<evaluator::DependencyCollector::Reference> rhs) {
+  return std::equal(
+      lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+      evaluator::DependencyCollector::Reference::Info::isEqual);
+}
+
 static bool verifyImportedLookupCache() {
   static const bool verify =
       ::getenv("SWIFT_VERIFY_IMPORTED_LOOKUP_CACHE") != nullptr;
@@ -336,6 +378,10 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
       }
     };
 
+    auto &recorder = ctx.evaluator.getDependencyRecorder();
+    const bool recording = recorder.isRecordingEnabled();
+    RecordedImportedLookup *recorded = nullptr;
+
     if constexpr (std::is_same_v<LookupStrategy, LookupByName>) {
       if (accessPath.empty()) {
         auto nameKey = getDerived()->getName().getOpaqueValue();
@@ -347,7 +393,21 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
             moduleOrFile, moduleScopeContext, nameKey, packed);
         rawKey = ImportCache::RawImportedLookupKey(&imports, module, nameKey,
                                                    kind);
-        if (auto cached = importCache.getCachedImportedLookup(*filteredKey)) {
+        if (recording) {
+          // The per-file cache below would skip recording the references of
+          // the lookup, so use a cache that also replays them. An entry is
+          // only filled by a repeated lookup, because the first one can also
+          // record the references of work that is only done once.
+          recorded = &getRecordedImportedLookups(ctx)[*filteredKey];
+          if (recorded->stored) {
+            fastResult.append(recorded->results.begin(),
+                              recorded->results.end());
+            haveFastResult = true;
+            if (!verifyImportedLookupCache())
+              recorder.replayReferences(recorded->refs);
+          }
+        } else if (auto cached =
+                       importCache.getCachedImportedLookup(*filteredKey)) {
           fastResult.append(cached->begin(), cached->end());
           haveFastResult = true;
         } else if (auto raw = importCache.getCachedRawImportedLookup(*rawKey)) {
@@ -363,6 +423,11 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
     } else {
     const size_t importsStart = decls.size();
     bool cacheable = filteredKey.has_value();
+    std::vector<evaluator::DependencyCollector::Reference> capturedRefs;
+    const bool capturing = recorded && recorded->evaluations > 0 &&
+                           recorder.hasActiveReferences();
+    if (capturing)
+      recorder.beginCapture(capturedRefs);
     SmallVector<ImportCache::RawImportedResult, 8> rawResults;
 
     OptionSet<ModuleLookupFlags> importedModuleLookupFlags = {};
@@ -429,7 +494,32 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
       visitImport(import, moduleScopeContext);
     }
 
-    if (cacheable) {
+    if (capturing)
+      recorder.endCapture();
+
+    if (cacheable && recorded) {
+      ArrayRef<ValueDecl *> found(decls.begin() + importsStart, decls.end());
+      if (recorded->stored) {
+        // Verification mode: the cached answer and the references it replays
+        // must match a fresh lookup.
+        if (!std::equal(fastResult.begin(), fastResult.end(), found.begin(),
+                        found.end()) ||
+            (capturing && !sameReferences(recorded->refs, capturedRefs))) {
+          llvm::errs() << "recorded imported lookup cache mismatch: "
+                       << fastResult.size() << " vs " << found.size()
+                       << " results, " << recorded->refs.size() << " vs "
+                       << capturedRefs.size() << " references\n";
+          abort();
+        }
+      } else {
+        if (capturing) {
+          recorded->results.assign(found.begin(), found.end());
+          recorded->refs = std::move(capturedRefs);
+          recorded->stored = true;
+        }
+        ++recorded->evaluations;
+      }
+    } else if (cacheable && !recording) {
       ArrayRef<ValueDecl *> found(decls.begin() + importsStart, decls.end());
       if (haveFastResult) {
         // Verification mode: the cached answer must match a fresh lookup.

@@ -11,6 +11,7 @@ using namespace swift;
 std::atomic<uint64_t> *fork_shared::HelperTable = nullptr;
 size_t fork_shared::HelperTableSlots = 0;
 bool fork_shared::ReuseLocalTypes = false;
+bool fork_shared::ReplaceOriginalBodyRange = false;
 
 void fork_shared::createHelperTable(size_t slots) {
   void *mem = ::mmap(nullptr, slots * sizeof(uint64_t), PROT_READ | PROT_WRITE,

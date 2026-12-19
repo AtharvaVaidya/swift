@@ -209,6 +209,9 @@ public:
   void registerRequestFunctions(Zone zone,
                                 ArrayRef<AbstractRequestFunction *> functions);
 
+  /// The recorder of request references used for incremental builds.
+  evaluator::DependencyRecorder &getDependencyRecorder() { return recorder; }
+
   void enumerateReferencesInFile(
       const SourceFile *SF,
       evaluator::DependencyRecorder::ReferenceEnumerator f) const {

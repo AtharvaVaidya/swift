@@ -14,6 +14,10 @@ namespace fork_shared {
 /// file, so the running image's metadata for its types is still right and
 /// IRGen need not emit it again.
 extern bool ReuseLocalTypes;
+/// Set while the warm daemon re-points a body at new text: the body's
+/// "original" range (used by scope lookup) must follow it, not stay on the
+/// text the daemon parsed first.
+extern bool ReplaceOriginalBodyRange;
 
 
 /// When non-null, a table in memory shared by all workers forked from one

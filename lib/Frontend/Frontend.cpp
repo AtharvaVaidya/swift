@@ -2071,7 +2071,9 @@ bool CompilerInstance::prepareWarmDeclDaemon() {
   }
   std::vector<ReuseItem> items;
   WarmDecls.skeleton = scratchParse(*Context, original, items);
-  // A copy of the file with room after every body.
+  // A copy of the file with room inside every body, before its closing
+  // brace: an edited body then keeps the braces where the declarations
+  // (accessor braces, storage and scope ranges) recorded them.
   StringRef text = SourceMgr.getEntireTextForBuffer(original);
   std::string padded;
   std::vector<size_t> offsets, capacities;
@@ -2081,8 +2083,9 @@ bool CompilerInstance::prepareWarmDeclDaemon() {
     offsets.push_back(padded.size());
     size_t room = std::max<size_t>(1024, item.body.size());
     capacities.push_back(item.body.size() + room);
-    padded.append(item.body.begin(), item.body.end());
+    padded.append(item.body.begin(), item.body.end() - 1);
     padded.append(room, ' ');
+    padded.push_back('}');
     cursor = item.body.data() + item.body.size();
   }
   padded.append(cursor, text.data() + text.size());
@@ -2109,7 +2112,7 @@ bool CompilerInstance::prepareWarmDeclDaemon() {
   bool same = primary && parsed.size() == items.size();
   for (size_t i = 0; same && i < parsed.size(); ++i)
     same = parsed[i].body.data() == WarmDecls.text + offsets[i] &&
-           parsed[i].body.size() == items[i].body.size();
+           parsed[i].body.size() == capacities[i];
   if (!same) {
     llvm::errs() << "[warm] could not map the primary file's bodies\n";
     ::_exit(1);
@@ -2117,7 +2120,7 @@ bool CompilerInstance::prepareWarmDeclDaemon() {
   for (size_t i = 0; i < parsed.size(); ++i) {
     bool check = reuseItemDefinesSomething(parsed[i]);
     WarmDecls.fns.push_back(parsed[i].fn);
-    WarmDecls.hashes.push_back(llvm::xxh3_64bits(parsed[i].body));
+    WarmDecls.hashes.push_back(llvm::xxh3_64bits(items[i].body));
     WarmDecls.checked.push_back(check);
     if (!check)
       (parsed[i].fn->*resetSkip)(
@@ -2180,11 +2183,15 @@ int CompilerInstance::applyWarmDeclEdit(
       continue;
     char *at = WarmDecls.text + WarmDecls.offsets[i];
     StringRef body = items[i].body;
-    memcpy(at, body.data(), body.size());
-    memset(at + body.size(), ' ', WarmDecls.capacities[i] - body.size());
+    size_t capacity = WarmDecls.capacities[i];
+    memcpy(at, body.data(), body.size() - 1);
+    memset(at + body.size() - 1, ' ', capacity - body.size());
+    at[capacity - 1] = '}';
+    fork_shared::ReplaceOriginalBodyRange = true;
     WarmDecls.fns[i]->setBodyToBeReparsed(
         SourceRange(SourceLoc::getFromPointer(at),
-                    SourceLoc::getFromPointer(at + body.size() - 1)));
+                    SourceLoc::getFromPointer(at + capacity - 1)));
+    fork_shared::ReplaceOriginalBodyRange = false;
     ++reparsed;
   }
   if (reparsed)

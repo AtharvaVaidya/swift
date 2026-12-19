@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
+#include "swift/Basic/ForkShared.h"
 #include "AbstractConformance.h"
 #include "ClangTypeConverter.h"
 #include "ForeignRepresentationInfo.h"
@@ -7304,6 +7305,10 @@ static bool isSourceLocInOrignalBuffer(const Decl *D, SourceLoc Loc) {
 
 void AbstractFunctionDecl::keepOriginalBodySourceRange() {
   auto &impl = getASTContext().getImpl();
+  if (fork_shared::ReplaceOriginalBodyRange) {
+    impl.OriginalBodySourceRanges.erase(this);
+    return;
+  }
   auto result =
       impl.OriginalBodySourceRanges.insert({this, getBodySourceRange()});
   assert((!result.second ||

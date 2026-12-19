@@ -25,6 +25,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallVector.h"
+#include <iterator>
 #include <vector>
 
 namespace swift {
@@ -84,6 +86,37 @@ class DependencyRecorder {
                           DependencyCollector::Reference::Info>>>
       activeRequestReferences;
 
+  /// Changes whenever a request starts or finishes recording or a request's
+  /// recorded references are cleared. Between two changes the innermost
+  /// active set only grows and every recorded vector stays alive, so a
+  /// vector that was already replayed into it need not be replayed again.
+  uint64_t replayGeneration = 1;
+
+  struct ReplayMemoEntry {
+    const DependencyCollector::Reference *data = nullptr;
+    size_t size = 0;
+    uint64_t generation = 0;
+  };
+
+  /// Remembers recently replayed reference vectors, keyed by their storage.
+  ReplayMemoEntry replayMemo[64];
+
+  struct Capture {
+    size_t depth;
+    std::vector<DependencyCollector::Reference> *out;
+  };
+
+  /// Active captures of the references added to the innermost active set.
+  llvm::SmallVector<Capture, 2> captures;
+
+  /// Called right before \p refs are added to the innermost active set.
+  void noteAdded(const DependencyCollector::Reference *begin,
+                 const DependencyCollector::Reference *end) {
+    for (auto &capture : captures)
+      if (capture.depth == activeRequestReferences.size())
+        capture.out->insert(capture.out->end(), begin, end);
+  }
+
 #ifndef NDEBUG
   /// Used to catch places where a request's writeDependencySink() method
   /// kicks off another request, which would break invariants, so we
@@ -96,6 +129,29 @@ public:
 
   /// Whether dependency recording is enabled.
   bool isRecordingEnabled() const { return shouldRecord; }
+
+  /// Whether references are currently being added to an active request.
+  bool hasActiveReferences() const {
+    return shouldRecord && !activeRequestReferences.empty();
+  }
+
+  /// Start appending to \p out, in order, every reference that is added to
+  /// the innermost active set (including ones it already contains), so a
+  /// caller that memoizes some work can later replay its references with
+  /// replayReferences().
+  void beginCapture(std::vector<DependencyCollector::Reference> &out) {
+    captures.push_back({activeRequestReferences.size(), &out});
+  }
+
+  void endCapture() { captures.pop_back(); }
+
+  /// Add \p refs, in order, to the innermost active set.
+  void replayReferences(ArrayRef<DependencyCollector::Reference> refs) {
+    if (!shouldRecord || activeRequestReferences.empty() || refs.empty())
+      return;
+    noteAdded(refs.begin(), refs.end());
+    activeRequestReferences.back().insert(refs.begin(), refs.end());
+  }
 
   /// Push a new empty set onto the activeRequestReferences stack.
   template<typename Request>
@@ -152,6 +208,7 @@ void evaluator::DependencyRecorder::beginRequest() {
   if (!Request::isEverCached && !Request::isDependencySource)
     return;
 
+  ++replayGeneration;
   activeRequestReferences.push_back({});
 }
 
@@ -162,6 +219,8 @@ void evaluator::DependencyRecorder::endRequest(const Request &req) {
 
   if (!Request::isEverCached && !Request::isDependencySource)
     return;
+
+  ++replayGeneration;
 
   // Grab all the dependencies we've recorded so far, and pop
   // the stack.
@@ -177,6 +236,7 @@ void evaluator::DependencyRecorder::endRequest(const Request &req) {
 
   // The recorded dependencies bubble up to the parent request.
   if (!activeRequestReferences.empty()) {
+    noteAdded(vec.data(), vec.data() + vec.size());
     activeRequestReferences.back().insert(vec.begin(),
                                           vec.end());
   }
@@ -200,8 +260,21 @@ void evaluator::DependencyRecorder::replayCachedRequest(const Request &req) {
   if (found == requestReferences.end<Request>())
     return;
 
-  activeRequestReferences.back().insert(found->second.begin(),
-                                        found->second.end());
+  const auto &refs = found->second;
+  if (refs.empty())
+    return;
+
+  noteAdded(refs.data(), refs.data() + refs.size());
+
+  // Replaying the same references into the same set again is a no-op.
+  auto &memo = replayMemo[(reinterpret_cast<uintptr_t>(refs.data()) >> 4) %
+                          std::size(replayMemo)];
+  if (memo.generation == replayGeneration && memo.data == refs.data() &&
+      memo.size == refs.size())
+    return;
+
+  activeRequestReferences.back().insert(refs.begin(), refs.end());
+  memo = {refs.data(), refs.size(), replayGeneration};
 }
 
 template<typename Request>
@@ -218,6 +291,7 @@ void evaluator::DependencyRecorder::handleDependencySourceRequest(
 template<typename Request>
 void evaluator::DependencyRecorder::clearRequest(
     const Request &req) {
+  ++replayGeneration;
   requestReferences.erase(req);
 }
 

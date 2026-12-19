@@ -725,10 +725,31 @@ static Expr *resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE, DeclContext *DC,
     // Note: this is part of a performance hack to prefer non-generic operators
     // to generic operators, because the former is far more efficient to check.
     if (UDRE->getRefKind() != DeclRefKind::Ordinary) {
+      // The comparator is called O(n log n) times; remember each declaration's
+      // generic function type and depth the first time they are asked for,
+      // so the requests are still evaluated in the same order as before.
+      llvm::SmallDenseMap<ValueDecl *, GenericFunctionType *, 16> genericOf;
+      llvm::SmallDenseMap<ValueDecl *, unsigned, 16> depthOf;
+      auto getGeneric = [&](ValueDecl *decl) {
+        auto found = genericOf.find(decl);
+        if (found != genericOf.end())
+          return found->second;
+        auto *generic = decl->getInterfaceType()->getAs<GenericFunctionType>();
+        genericOf[decl] = generic;
+        return generic;
+      };
+      auto getDepth = [&](ValueDecl *decl, GenericFunctionType *generic) {
+        auto found = depthOf.find(decl);
+        if (found != depthOf.end())
+          return found->second;
+        unsigned depth = generic->getGenericSignature()->getMaxDepth();
+        depthOf[decl] = depth;
+        return depth;
+      };
       std::stable_sort(ResultValues.begin(), ResultValues.end(),
                        [&](ValueDecl *x, ValueDecl *y) -> bool {
-        auto xGeneric = x->getInterfaceType()->getAs<GenericFunctionType>();
-        auto yGeneric = y->getInterfaceType()->getAs<GenericFunctionType>();
+        auto xGeneric = getGeneric(x);
+        auto yGeneric = getGeneric(y);
         if (static_cast<bool>(xGeneric) != static_cast<bool>(yGeneric)) {
           return xGeneric? false : true;
         }
@@ -736,8 +757,8 @@ static Expr *resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE, DeclContext *DC,
         if (!xGeneric)
           return false;
 
-        unsigned xDepth = xGeneric->getGenericSignature()->getMaxDepth();
-        unsigned yDepth = yGeneric->getGenericSignature()->getMaxDepth();
+        unsigned xDepth = getDepth(x, xGeneric);
+        unsigned yDepth = getDepth(y, yGeneric);
         return xDepth < yDepth;
       });
     }

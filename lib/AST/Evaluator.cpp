@@ -172,6 +172,7 @@ void evaluator::DependencyRecorder::recordDependency(
   if (activeRequestReferences.empty())
     return;
 
+  noteAdded(&ref, &ref + 1);
   activeRequestReferences.back().insert(ref);
 }
 
