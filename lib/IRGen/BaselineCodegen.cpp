@@ -1554,11 +1554,59 @@ struct Emitter {
         case Intrinsic::stacksave: w(0x910003E8); w(strX(8, slotOf[I])); return true;
         case Intrinsic::stackrestore: { SmallVector<int, 1> s; if (!leaves(CI->getArgOperand(0), s)) return false; w(ldrX(8, s[0])); w(0x9100011F); return true; }
         case Intrinsic::trap: w(0xD4200020); return true;
+        case Intrinsic::memset: case Intrinsic::memcpy: {
+          // The regular code generator writes a memset or memcpy of a known length up to 32 bytes
+          // as loads and stores, and calls the library above that; so does this. (The debugger's
+          // zeroing of every local is such a memset.)
+          bool set = Fc->getIntrinsicID() == Intrinsic::memset;
+          auto *L = dyn_cast<ConstantInt>(CI->getArgOperand(2)), *V = set ? dyn_cast<ConstantInt>(CI->getArgOperand(1)) : nullptr;
+          auto *Vol = dyn_cast<ConstantInt>(CI->getArgOperand(3));
+          if (!L || L->getZExtValue() > 32 || !Vol || !Vol->isZero() || (set && (!V || !V->isZero()))) break;
+          SmallVector<int, 2> d; if (!leaves(CI->getArgOperand(0), d)) return false;
+          if (!set && !leaves(CI->getArgOperand(1), d)) return false;
+          uint64_t n = L->getZExtValue(), o = 0;
+          w(ldrX(9, d[0]));
+          if (!set) w(ldrX(10, d[1]));
+          for (; o + 8 <= n; o += 8) {
+            if (set) w(0xF800013F | (uint32_t)(o << 12));               // stur xzr, [x9, #o]
+            else { w(0xF8400148 | (uint32_t)(o << 12)); w(0xF8000128 | (uint32_t)(o << 12)); }  // ldur x8, [x10, #o]; stur x8, [x9, #o]
+          }
+          for (; o < n; o++) {
+            if (set) w(0x3800013F | (uint32_t)(o << 12));               // sturb wzr, [x9, #o]
+            else { w(0x38400148 | (uint32_t)(o << 12)); w(0x38000128 | (uint32_t)(o << 12)); }  // ldurb w8; sturb w8
+          }
+          return true;
+        }
         case Intrinsic::swift_async_context_addr:
           if (!isAsync) return fail("async context addr");
           w(0xD10023A8); w(strX(8, slotOf[I])); return true; // sub x8, x29, #8
         default: break;
         }
+      }
+      return opInst(I);
+    }
+    case Instruction::FMul: {
+      // The regular code generator selects fmul(x, fneg y) and fmul(fneg x, y) of one block as
+      // fnmul x, y: -(x * y). With a NaN operand that flips the sign of the result, which a
+      // separate fneg and fmul do not; so write fnmul here too.
+      Type *T = I->getType();
+      auto negOf = [&](Value *v) -> Value * {
+        auto *N = dyn_cast<UnaryOperator>(v);
+        return N && N->getOpcode() == Instruction::FNeg && N->getParent() == I->getParent() ? N->getOperand(0) : nullptr;
+      };
+      Value *x = I->getOperand(0), *y = I->getOperand(1);
+      Value *nx = negOf(x), *ny = negOf(y);
+      if ((T->isFloatTy() || T->isDoubleTy()) && (nx != nullptr) != (ny != nullptr)) {
+        Value *a = nx ? nx : x, *b = ny ? ny : y;
+        SmallVector<int, 1> sa, sb;
+        if (!leaves(a, sa) || !leaves(b, sb)) return false;
+        bool d = T->isDoubleTy();
+        w(ldrX(8, sa[0])); w(d ? 0x9E670100 : 0x1E270100);   // fmov d0/s0, x8/w8
+        w(ldrX(8, sb[0])); w(d ? 0x9E670101 : 0x1E270101);   // fmov d1/s1, x8/w8
+        w(d ? 0x1E618800 : 0x1E218800);                       // fnmul d0, d0, d1 / s0, s0, s1
+        w(d ? 0x9E660008 : 0x1E260008);                       // fmov x8, d0 / w8, s0
+        w(strX(8, slotOf[I]));
+        return true;
       }
       return opInst(I);
     }
