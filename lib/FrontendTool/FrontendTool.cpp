@@ -2154,10 +2154,41 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath,
   const char *baselinePath = ::getenv("SWIFT_REUSE_BASELINE");
   if (!baselinePath || early != reuseEarly())
     return;
+  auto existing = llvm::MemoryBuffer::getFile(baselinePath);
+  llvm::StringMap<uint64_t> baseline;
+  if (existing) {
+    StringRef rest = (*existing)->getBuffer();
+    while (!rest.empty()) {
+      auto [line, tail] = rest.split('\n');
+      rest = tail;
+      auto [hash, name] = line.split(' ');
+      uint64_t value = 0;
+      if (!name.empty() && !hash.getAsInteger(16, value))
+        baseline[name] = value;
+    }
+  }
+  // A warm body-only edit can only change SIL inside the edited bodies: every
+  // other function the image has keeps its hash without being printed.
+  auto ownedByEditedBody = [](SILFunction &F) {
+    for (auto *DC = F.getDeclContext(); DC; DC = DC->getParent())
+      if (auto *fn = dyn_cast_or_null<AbstractFunctionDecl>(DC->getAsDecl()))
+        if (fork_shared::isEditedBody(fn))
+          return true;
+    return false;
+  };
+  bool onlyEdited = existing && fork_shared::haveEditedBodies() &&
+                    !::getenv("SWIFT_REUSE_HASH_ALL");
   llvm::StringMap<uint64_t> current;
   for (SILFunction &F : M) {
     if (!F.isDefinition())
       continue;
+    if (onlyEdited && !ownedByEditedBody(F)) {
+      auto it = baseline.find(F.getName());
+      if (it != baseline.end()) {
+        current[F.getName()] = it->getValue();
+        continue;
+      }
+    }
     std::string text;
     llvm::raw_string_ostream os(text);
     F.print(os);
@@ -2166,7 +2197,6 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath,
       if (F.getName().contains(dump))
         llvm::errs() << text;
   }
-  auto existing = llvm::MemoryBuffer::getFile(baselinePath);
   if (!existing) {
     std::error_code ec;
     llvm::raw_fd_ostream out(baselinePath, ec);
@@ -2174,16 +2204,6 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath,
       out << llvm::format_hex_no_prefix(entry.getValue(), 16) << " "
           << entry.getKey() << "\n";
     return;
-  }
-  llvm::StringMap<uint64_t> baseline;
-  StringRef rest = (*existing)->getBuffer();
-  while (!rest.empty()) {
-    auto [line, tail] = rest.split('\n');
-    rest = tail;
-    auto [hash, name] = line.split(' ');
-    uint64_t value = 0;
-    if (!name.empty() && !hash.getAsInteger(16, value))
-      baseline[name] = value;
   }
   // The baseline tracks what the running image holds: after this compile,
   // that is every function emitted now plus the ones left as they were.
@@ -2352,6 +2372,7 @@ static bool performCompileStepsPostSILGen(
 
   FrontendStatsTracer tracer(SM->getASTContext().Stats,
                              "SIL-and-LLVM-processing");
+  warmMark("SILGen");
 
   const auto &Invocation = Instance.getInvocation();
   const auto &opts = Invocation.getFrontendOptions();
@@ -2444,6 +2465,7 @@ static bool performCompileStepsPostSILGen(
   SM->setSerializeSILAction(SerializeSILModuleAction);
 
   applyReuseBaseline(*SM, PSPs.OutputFilename, /*early=*/true);
+  warmMark("reuse decided");
 
   // Perform optimizations and mandatory/diagnostic passes.
   if (Instance.performSILProcessing(SM.get()))

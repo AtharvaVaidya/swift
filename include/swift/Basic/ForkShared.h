@@ -18,6 +18,11 @@ extern bool ReuseLocalTypes;
 /// "original" range (used by scope lookup) must follow it, not stay on the
 /// text the daemon parsed first.
 extern bool ReplaceOriginalBodyRange;
+/// Warm edit: the function declarations whose bodies changed since the image
+/// was built. Empty when the request isn't a warm body-only edit.
+void noteEditedBody(const void *fn);
+bool isEditedBody(const void *fn);
+bool haveEditedBodies();
 
 
 /// When non-null, a table in memory shared by all workers forked from one

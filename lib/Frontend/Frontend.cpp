@@ -2258,6 +2258,7 @@ int CompilerInstance::applyWarmDeclEdit(
     AbstractFunctionDecl *fn = WarmDecls.fns[i];
     if (emit[i]) {
       (fn->*resetSkip)(AbstractFunctionDecl::BodySkippedStatus::NotSkipped);
+      fork_shared::noteEditedBody(fn);
       ++emitted;
     }
     if ((emit[i] && !WarmDecls.checked[i]) || reparse[i]) {

@@ -2,6 +2,7 @@
 #include "swift/Basic/ForkShared.h"
 #include "llvm/Support/xxhash.h"
 #include <sys/mman.h>
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <cstdlib>
@@ -12,6 +13,15 @@ std::atomic<uint64_t> *fork_shared::HelperTable = nullptr;
 size_t fork_shared::HelperTableSlots = 0;
 bool fork_shared::ReuseLocalTypes = false;
 bool fork_shared::ReplaceOriginalBodyRange = false;
+
+static llvm::SmallPtrSet<const void *, 8> editedBodies;
+static bool editedBodiesKnown = false;
+void fork_shared::noteEditedBody(const void *fn) {
+  editedBodies.insert(fn);
+  editedBodiesKnown = true;
+}
+bool fork_shared::isEditedBody(const void *fn) { return editedBodies.count(fn); }
+bool fork_shared::haveEditedBodies() { return editedBodiesKnown; }
 
 void fork_shared::createHelperTable(size_t slots) {
   void *mem = ::mmap(nullptr, slots * sizeof(uint64_t), PROT_READ | PROT_WRITE,
