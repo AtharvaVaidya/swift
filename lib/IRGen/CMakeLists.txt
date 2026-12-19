@@ -48,6 +48,7 @@ add_swift_host_library(swiftIRGen STATIC
   GenValueWitness.cpp
   IRABIDetailsProvider.cpp
   IRGen.cpp
+  BaselineCodegen.cpp
   IRGenDebugInfo.cpp
   IRGenFunction.cpp
   IRGenMangler.cpp

@@ -2033,7 +2033,13 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
   }
 }
 
+/// Set in a warm daemon's forked child: it exits once its outputs are
+/// written, so freeing what it built is wasted time.
+static bool warmChildProcess = false;
+
 static void freeASTContextIfPossible(CompilerInstance &Instance) {
+  if (warmChildProcess)
+    return;
   // If the stats reporter is installed, we need the ASTContext to live through
   // the entire compilation process.
   if (Instance.getASTContext().Stats) {
@@ -2121,6 +2127,7 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
 /// SWIFT_WARM_TIMES: milliseconds since the warm request reached the child,
 /// at each stage, on stderr.
 static std::chrono::steady_clock::time_point warmStart;
+static std::chrono::steady_clock::time_point warmAccepted;
 static bool warmTimes = false;
 static void warmMark(const char *stage) {
   if (!warmTimes)
@@ -2132,9 +2139,18 @@ static void warmMark(const char *stage) {
                << "\n";
 }
 
-static void applyReuseBaseline(SILModule &M, StringRef outputPath) {
+// Reuse is decided on raw SIL, before the mandatory passes, so those passes
+// only run on the functions that are emitted again. SWIFT_REUSE_LATE=1
+// decides it after SIL lowering instead.
+static bool reuseEarly() {
+  static const bool early = ::getenv("SWIFT_REUSE_LATE") == nullptr;
+  return early;
+}
+
+static void applyReuseBaseline(SILModule &M, StringRef outputPath,
+                               bool early) {
   const char *baselinePath = ::getenv("SWIFT_REUSE_BASELINE");
-  if (!baselinePath)
+  if (!baselinePath || early != reuseEarly())
     return;
   llvm::StringMap<uint64_t> current;
   for (SILFunction &F : M) {
@@ -2223,8 +2239,11 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath) {
           stack.push_back(caller);
     }
   }
+  // Before the mandatory passes, a transparent function must keep its body
+  // so its callers can still inline it.
   auto droppable = [&](SILFunction &F) {
-    return isPublic(F) && !dirty.count(&F) && baseline.count(F.getName());
+    return isPublic(F) && !dirty.count(&F) && baseline.count(F.getName()) &&
+           !(early && F.isTransparent());
   };
   llvm::SmallPtrSet<SILFunction *, 32> keep;
   SmallVector<SILFunction *, 64> work;
@@ -2311,6 +2330,8 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath) {
       continue;
     reused << F.getName() << "\n";
     F.convertToDeclaration();
+    F.setNeedBreakInfiniteLoops(false);
+    F.setNeedCompleteLifetimes(false);
     if (F.getLinkage() == SILLinkage::Public ||
         F.getLinkage() == SILLinkage::Package)
       F.setLinkage(SILLinkage::PublicExternal);
@@ -2420,6 +2441,8 @@ static bool performCompileStepsPostSILGen(
   // can be serialized at any moment, e.g. during the optimization pipeline.
   SM->setSerializeSILAction(SerializeSILModuleAction);
 
+  applyReuseBaseline(*SM, PSPs.OutputFilename, /*early=*/true);
+
   // Perform optimizations and mandatory/diagnostic passes.
   if (Instance.performSILProcessing(SM.get()))
     return true;
@@ -2480,7 +2503,7 @@ static bool performCompileStepsPostSILGen(
   warmMark("SILGen and mandatory passes");
   runSILLoweringPasses(*SM);
   warmMark("SIL lowering");
-  applyReuseBaseline(*SM, PSPs.OutputFilename);
+  applyReuseBaseline(*SM, PSPs.OutputFilename, /*early=*/false);
   warmMark("reuse");
 
   // If we are asked to emit lowered SIL, dump it now and return.
@@ -2829,6 +2852,7 @@ static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
       reply(222); // not this daemon's job; the client compiles cold
       continue;
     }
+    warmAccepted = std::chrono::steady_clock::now();
     pid_t pid = ::fork();
     if (pid == 0) {
       ::close(listener);
@@ -3040,6 +3064,19 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     ::unsetenv("SWIFT_WARM_SOCKET");
     Instance->preloadImportsForWarmDaemon();
     bool warmDecls = Instance->prepareWarmDeclDaemon();
+    if (warmDecls && !::getenv("SWIFT_WARM_NO_PREWARM")) {
+      // Lower the file once and throw the result away: what that loads from
+      // imported modules (declarations, conformances, type lowerings) then
+      // comes with every forked request instead of being loaded again.
+      SILOptions silOpts = Instance->getInvocation().getSILOptions();
+      IRGenOptions irgenOpts = Instance->getInvocation().getIRGenOptions();
+      for (auto *primary : Instance->getPrimarySourceFiles()) {
+        auto SM = performASTLowering(*primary, Instance->getSILTypes(),
+                                     silOpts, &irgenOpts);
+        runSILDiagnosticPasses(*SM);
+        runSILLoweringPasses(*SM);
+      }
+    }
     std::string warmCwd;
     if (runWarmDaemon(warmSocket, Args, warmArgStorage, warmCwd) != 0) {
       Instance->getDiags().diagnose(SourceLoc(), diag::error_open_input_file,
@@ -3063,8 +3100,12 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     }
     warmStart = std::chrono::steady_clock::now();
     warmTimes = ::getenv("SWIFT_WARM_TIMES") != nullptr;
-    if (warmTimes)
+    warmChildProcess = !::getenv("SWIFT_WARM_FULL_EXIT");
+    if (warmTimes) {
       std::atexit([] { warmMark("exit"); });
+      ::fprintf(stderr, "[time] %7.1f ms request read to child start\n",
+                std::chrono::duration<double, std::milli>(warmStart - warmAccepted).count());
+    }
     if (warmDecls) {
       if (int code = Instance->applyWarmDeclEdit(edited))
         ::_exit(code);
@@ -3173,6 +3214,14 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     StatsReporter->noteCurrentProcessExitStatus(r);
 
   DH.endMessage(r);
+  if (warmChildProcess && !Instance->getStatsReporter()) {
+    // Outputs are written; skip tearing down the compiler instance.
+    llvm::outs().flush();
+    llvm::errs().flush();
+    ::fflush(nullptr);
+    warmMark("exit");
+    ::_exit(r);
+  }
   return r;
 }
 

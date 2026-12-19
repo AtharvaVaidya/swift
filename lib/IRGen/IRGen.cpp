@@ -903,6 +903,11 @@ bool swift::performLLVM(const IRGenOptions &Opts, DiagnosticEngine &Diags,
   return res;
 }
 
+namespace swift_baseline {
+bool split(llvm::Module &M, const char *cachePath, std::string &baseObj, std::string &stats);
+std::string merge(const std::string &rest, const std::string &base, std::string &err);
+}
+
 bool swift::compileAndWriteLLVM(
     llvm::Module *module, llvm::TargetMachine *targetMachine,
     const IRGenOptions &opts, UnifiedStatsReporter *stats,
@@ -923,6 +928,45 @@ bool swift::compileAndWriteLLVM(
   }
   case IRGenOutputKind::NativeAssembly:
   case IRGenOutputKind::ObjectFile: {
+    if (::getenv("SWIFT_BASELINE_TRACE"))
+      llvm::errs() << "[baseline] object emission, kind " << unsigned(opts.OutputKind)
+                   << " casid " << (casid != nullptr) << " cache "
+                   << (::getenv("SWIFT_BASELINE_CACHE") ? "set" : "unset") << "\n";
+    // Baseline code generator: functions it accepts are emitted from precompiled stencils,
+    // the rest of the module by the regular pipeline, then both objects are merged.
+    if (opts.OutputKind == IRGenOutputKind::ObjectFile && !casid)
+      if (const char *blCache = ::getenv("SWIFT_BASELINE_CACHE")) {
+        std::string baseObj, blStats;
+        bool accepted = swift_baseline::split(*module, blCache, baseObj, blStats);
+        if (!accepted)
+          if (const char *blLog = ::getenv("SWIFT_BASELINE_LOG")) {
+            std::error_code EC;
+            llvm::raw_fd_ostream L(blLog, EC, llvm::sys::fs::OF_Append);
+            if (!EC) L << blStats << "\n";
+          }
+        if (accepted) {
+          llvm::SmallVector<char, 0> rest;
+          llvm::raw_svector_ostream restOS(rest);
+          legacy::PassManager EP;
+          EP.add(createTargetTransformInfoWrapperPass(targetMachine->getTargetIRAnalysis()));
+          if (targetMachine->addPassesToEmitFile(EP, restOS, nullptr, CodeGenFileType::ObjectFile, !opts.Verify)) {
+            diagnoseSync(diags, diagMutex, SourceLoc(), diag::error_codegen_init_fail);
+            return true;
+          }
+          EP.run(*module);
+          std::string err;
+          std::string merged = swift_baseline::merge(std::string(rest.data(), rest.size()), baseObj, err);
+          if (merged.empty())
+            llvm::report_fatal_error(llvm::Twine("baseline object merge failed: ") + err);
+          out << merged;
+          if (const char *blLog = ::getenv("SWIFT_BASELINE_LOG")) {
+            std::error_code EC;
+            llvm::raw_fd_ostream L(blLog, EC, llvm::sys::fs::OF_Append);
+            if (!EC) L << blStats << "\n";
+          }
+          break;
+        }
+      }
     legacy::PassManager EmitPasses;
     CodeGenFileType FileType;
     FileType =

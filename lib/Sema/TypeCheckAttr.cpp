@@ -785,8 +785,16 @@ void AttributeChecker::visitMutationAttr(DeclAttribute *attr) {
 
 void AttributeChecker::visitDynamicAttr(DynamicAttr *attr) {
   // Members cannot be both dynamic and @_transparent.
-  if (D->getAttrs().hasAttribute<TransparentAttr>())
+  if (D->getAttrs().hasAttribute<TransparentAttr>()) {
+    // An implicit 'dynamic' (-enable-implicit-dynamic) is never added to a
+    // transparent declaration; when the order of checking adds it anyway,
+    // as a warm daemon that lowered the file before can, just drop it.
+    if (attr->isImplicit()) {
+      D->getAttrs().removeAttribute(attr);
+      return;
+    }
     diagnoseAndRemoveAttr(attr, diag::dynamic_with_transparent);
+  }
 }
 
 /// Replaces asynchronous IBActionAttr/IBSegueActionAttr function declarations
