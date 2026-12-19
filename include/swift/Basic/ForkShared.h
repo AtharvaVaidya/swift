@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace swift {
 namespace fork_shared {
@@ -23,6 +24,10 @@ extern bool ReplaceOriginalBodyRange;
 void noteEditedBody(const void *fn);
 bool isEditedBody(const void *fn);
 bool haveEditedBodies();
+const std::vector<const void *> &editedBodies();
+/// SILGen and IRGen work only on the edited bodies (and what they need)
+/// instead of the whole file. Off with SWIFT_REUSE_SILGEN_FILE=1.
+bool editedOnly();
 
 
 /// When non-null, a table in memory shared by all workers forked from one

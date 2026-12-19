@@ -2273,6 +2273,8 @@ int CompilerInstance::applyWarmDeclEdit(
     }
   }
   writeReuseHashes(livePath, skeleton, now);
+  if (!emitted)
+    fork_shared::noteEditedBody(nullptr);
   fork_shared::ReuseLocalTypes = !::getenv("SWIFT_REUSE_EMIT_TYPES");
   if (trace)
     llvm::errs() << "[warm] " << emitted << " of " << items.size()

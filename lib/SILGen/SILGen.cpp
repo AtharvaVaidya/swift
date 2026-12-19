@@ -752,6 +752,25 @@ static bool isEmittedOnDemand(SILModule &M, SILDeclRef constant) {
   if (constant.isForeign)
     return false;
 
+  // Edited bodies only: a function of this file they use gets a body when
+  // the image can't lend it (not exported) or callers must inline it.
+  if (fork_shared::editedOnly()) {
+    auto *DC = constant.getInnermostDeclContext();
+    auto *SF = DC ? DC->getParentSourceFile() : nullptr;
+    if (SF && SF->isPrimary()) {
+      if (auto *afd = dyn_cast<AbstractFunctionDecl>(constant.getDecl()))
+        if (afd->hasBody() && afd->isBodySkipped())
+          return false;
+      auto linkage = constant.getLinkage(ForDefinition);
+      bool exported =
+          linkage == SILLinkage::Public || linkage == SILLinkage::Package;
+      // As in emitOrDelayFunction: exported code the compiler writes always
+      // binds to the image's copy, transparent or not.
+      if (!exported || (constant.isTransparent() && constant.hasUserWrittenCode()))
+        return true;
+    }
+  }
+
   auto *d = constant.getDecl();
   auto *dc = d->getDeclContext();
 
@@ -2233,6 +2252,25 @@ void SILGenModule::tryEmitPropertyDescriptor(AbstractStorageDecl *decl) {
   (void)SILProperty::create(M, /*serializedKind*/ 0, decl, component);
 }
 
+// Warm body-only edit: the image has everything else this file defines, so
+// lower just the edited bodies; what they need from the file comes on demand.
+bool SILGenModule::emitEditedBodiesOnly() {
+  if (!fork_shared::editedOnly())
+    return false;
+  for (const void *p : fork_shared::editedBodies()) {
+    auto *afd = static_cast<AbstractFunctionDecl *>(const_cast<void *>(p));
+    if (!afd)
+      continue;
+    if (afd->isObjC() || !isa<FuncDecl>(afd))
+      return false;
+  }
+  for (const void *p : fork_shared::editedBodies())
+    if (p)
+      emitFunction(cast<FuncDecl>(
+          static_cast<AbstractFunctionDecl *>(const_cast<void *>(p))));
+  return true;
+}
+
 void SILGenModule::emitSourceFile(SourceFile *sf) {
   // Type-check the file if we haven't already.
   performTypeChecking(*sf);
@@ -2356,8 +2394,11 @@ ASTLoweringRequest::evaluate(Evaluator &evaluator,
   // Emit any whole-files needed.
   for (auto file : desc.getFilesToEmit()) {
     if (auto *nextSF = dyn_cast<SourceFile>(file))
-      if (fork_shared::inPart(nextSF->getFilename()))
+      if (fork_shared::inPart(nextSF->getFilename())) {
+        if (nextSF->isPrimary() && SGM.emitEditedBodiesOnly())
+          continue;
         SGM.emitSourceFile(nextSF);
+      }
   }
 
   // Also make sure to process any intermediate files that may contain SIL.

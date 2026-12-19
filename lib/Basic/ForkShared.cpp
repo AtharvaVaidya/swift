@@ -14,14 +14,23 @@ size_t fork_shared::HelperTableSlots = 0;
 bool fork_shared::ReuseLocalTypes = false;
 bool fork_shared::ReplaceOriginalBodyRange = false;
 
-static llvm::SmallPtrSet<const void *, 8> editedBodies;
+static llvm::SmallPtrSet<const void *, 8> editedBodySet;
+static std::vector<const void *> editedBodyList;
 static bool editedBodiesKnown = false;
 void fork_shared::noteEditedBody(const void *fn) {
-  editedBodies.insert(fn);
+  if (editedBodySet.insert(fn).second)
+    editedBodyList.push_back(fn);
   editedBodiesKnown = true;
 }
-bool fork_shared::isEditedBody(const void *fn) { return editedBodies.count(fn); }
+bool fork_shared::isEditedBody(const void *fn) { return editedBodySet.count(fn); }
 bool fork_shared::haveEditedBodies() { return editedBodiesKnown; }
+const std::vector<const void *> &fork_shared::editedBodies() {
+  return editedBodyList;
+}
+bool fork_shared::editedOnly() {
+  static const bool off = ::getenv("SWIFT_REUSE_SILGEN_FILE") != nullptr;
+  return editedBodiesKnown && ReuseLocalTypes && !off;
+}
 
 void fork_shared::createHelperTable(size_t slots) {
   void *mem = ::mmap(nullptr, slots * sizeof(uint64_t), PROT_READ | PROT_WRITE,

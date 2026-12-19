@@ -132,6 +132,8 @@ public:
 
   /// Main entry point.
   void emitSourceFile(SourceFile *sf);
+  /// Emit only a warm edit's changed bodies; false if the whole file is needed.
+  bool emitEditedBodiesOnly();
 
   /// Lazy entry point for Feature::LazyImmediate.
   void emitSymbolSource(SymbolSource Source);
