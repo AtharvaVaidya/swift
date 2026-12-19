@@ -16,8 +16,8 @@
 
 using namespace swift;
 
-uint64_t fork_shared::PhaseScopeTicks[2] = {0, 0};
-thread_local unsigned fork_shared::PhaseScopeDepth[2] = {0, 0};
+uint64_t fork_shared::PhaseScopeTicks[3] = {0, 0, 0};
+thread_local unsigned fork_shared::PhaseScopeDepth[3] = {0, 0, 0};
 bool fork_shared::phaseTimersOn() {
   static const bool on = ::getenv("SWIFT_PHASE_INSTR") != nullptr;
   return on;
@@ -37,12 +37,13 @@ void fork_shared::phaseMark(const char *stage) {
   if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru) != 0)
     return;
   char line[256];
-  int n = ::snprintf(line, sizeof line, "%d %d %llu %llu %llu %llu %s\n",
+  int n = ::snprintf(line, sizeof line, "%d %d %llu %llu %llu %llu %llu %s\n",
                      (int)getpid(), (int)getppid(),
                      (unsigned long long)ru.ri_instructions,
                      (unsigned long long)mach_absolute_time(),
                      (unsigned long long)PhaseScopeTicks[0],
-                     (unsigned long long)PhaseScopeTicks[1], stage);
+                     (unsigned long long)PhaseScopeTicks[1],
+                     (unsigned long long)PhaseScopeTicks[2], stage);
   int fd = ::open(path, O_WRONLY | O_APPEND | O_CREAT, 0644);
   if (fd < 0)
     return;
@@ -136,23 +137,28 @@ bool fork_shared::claimHelper(llvm::StringRef name) {
   return true; // table full: define locally (still correct, just duplicated)
 }
 
+static llvm::StringSet<> *readPartFiles(const char *path) {
+  if (!path)
+    return nullptr;
+  auto buf = llvm::MemoryBuffer::getFile(path);
+  if (!buf)
+    return nullptr;
+  auto *set = new llvm::StringSet<>();
+  llvm::StringRef rest = (*buf)->getBuffer();
+  while (!rest.empty()) {
+    auto [line, tail] = rest.split('\n');
+    rest = tail;
+    if (!line.trim().empty())
+      set->insert(line.trim());
+  }
+  return set;
+}
+static llvm::StringSet<> *PartFiles = readPartFiles(::getenv("SWIFT_PART_FILES"));
+
+void fork_shared::setPartFiles(const char *listPath) {
+  PartFiles = readPartFiles(listPath);
+}
+
 bool fork_shared::inPart(llvm::StringRef filename) {
-  static llvm::StringSet<> *part = [] () -> llvm::StringSet<> * {
-    const char *path = ::getenv("SWIFT_PART_FILES");
-    if (!path)
-      return nullptr;
-    auto buf = llvm::MemoryBuffer::getFile(path);
-    if (!buf)
-      return nullptr;
-    auto *set = new llvm::StringSet<>();
-    llvm::StringRef rest = (*buf)->getBuffer();
-    while (!rest.empty()) {
-      auto [line, tail] = rest.split('\n');
-      rest = tail;
-      if (!line.trim().empty())
-        set->insert(line.trim());
-    }
-    return set;
-  }();
-  return !part || part->contains(filename);
+  return !PartFiles || PartFiles->contains(filename);
 }

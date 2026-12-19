@@ -62,17 +62,21 @@ bool claimHelper(llvm::StringRef name);
 /// interface. Only the listed files are type-checked and serialized.
 bool inPart(llvm::StringRef filename);
 
+/// Replace the part file list (a forked emitter building one part).
+void setPartFiles(const char *listPath);
+
 /// SWIFT_PHASE_INSTR=<file>: append "<pid> <ppid> <instructions> <stage>"
 /// for each stage a frontend process finishes.
 void phaseMark(const char *stage);
 
 /// With SWIFT_PHASE_INSTR, the time spent inside the outermost such scope of
-/// each kind (0: Swift module deserialization, 1: Clang import) is added up
+/// each kind (0: Swift module deserialization, 1: Clang import, 2: function
+/// body type checking) is added up
 /// and reported with every phase mark.
 bool phaseTimersOn();
 uint64_t phaseTicks();
-extern uint64_t PhaseScopeTicks[2];
-extern thread_local unsigned PhaseScopeDepth[2];
+extern uint64_t PhaseScopeTicks[3];
+extern thread_local unsigned PhaseScopeDepth[3];
 template <unsigned Kind> struct PhaseScope {
   uint64_t start = 0;
   PhaseScope() {
@@ -88,6 +92,7 @@ template <unsigned Kind> struct PhaseScope {
 };
 using DeserializeScope = PhaseScope<0>;
 using ClangImportScope = PhaseScope<1>;
+using BodyCheckScope = PhaseScope<2>;
 
 } // namespace fork_shared
 } // namespace swift

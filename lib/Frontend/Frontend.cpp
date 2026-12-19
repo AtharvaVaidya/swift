@@ -1736,7 +1736,7 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
                                       getPrimarySourceFiles().end());
   if (workers > primaries.size())
     workers = primaries.size();
-  if (workers < 2 && !(::getenv("SWIFT_FORK_EMIT_MODULE") && ForkEmitModuleHook))
+  if (workers < 2 && !((::getenv("SWIFT_FORK_EMIT_MODULE") || ::getenv("SWIFT_FORK_EMIT_PARTS")) && ForkEmitModuleHook))
     return;
 
   bool trace = ::getenv("SWIFT_FORK_TRACE");
@@ -1821,18 +1821,35 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
   if (::getenv("SWIFT_FORK_SHARE_HELPERS"))
     fork_shared::createHelperTable(1u << 22);
 
-  pid_t emitter = -1;
-  const char *emitPath = ::getenv("SWIFT_FORK_EMIT_MODULE");
-  if (emitPath && ForkEmitModuleHook) {
-    emitter = ::fork();
+  // SWIFT_FORK_EMIT_PARTS="<files list>=<part module>,...": one forked
+  // emitter per interface part (see SWIFT_PART_FILES), else one for the module.
+  std::vector<std::pair<std::string, std::string>> emitJobs;
+  if (const char *parts = ::getenv("SWIFT_FORK_EMIT_PARTS")) {
+    llvm::SmallVector<llvm::StringRef, 8> items;
+    llvm::StringRef(parts).split(items, ',', -1, false);
+    for (auto item : items) {
+      auto [list, path] = item.split('=');
+      emitJobs.push_back({list.str(), path.str()});
+    }
+  } else if (const char *path = ::getenv("SWIFT_FORK_EMIT_MODULE")) {
+    emitJobs.push_back({"", path});
+  }
+  std::vector<pid_t> emitters;
+  for (unsigned e = 0; e < emitJobs.size() && ForkEmitModuleHook; ++e) {
+    const char *emitPath = emitJobs[e].second.c_str();
+    pid_t emitter = ::fork();
+    if (emitter > 0)
+      emitters.push_back(emitter);
     if (emitter == 0) {
+      if (!emitJobs[e].first.empty())
+        fork_shared::setPartFiles(emitJobs[e].first.c_str());
       fork_shared::phaseMark("emitter start");
       if (auto *registry = Context->getPluginLoader().getRegistry())
         registry->detachAfterFork();
       if (auto *stats = getStatsReporter())
-        stats->appendToFilenamesForFork(9999);
+        stats->appendToFilenamesForFork(9999 + e);
       if (trace) {
-        forkTraceWorker = 9999;
+        forkTraceWorker = 9999 + e;
         forkTraceFiles = primaries.size();
         ::atexit(forkTraceAtExit);
       }
@@ -1877,8 +1894,8 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
     }
     while (running--)
       reap(-1);
-    if (emitter > 0)
-      reap(emitter);
+    for (pid_t e : emitters)
+      reap(e);
     ::_exit(failed);
   }
 
@@ -1897,8 +1914,8 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
   }
   for (pid_t pid : children)
     reap(pid);
-  if (emitter > 0)
-    reap(emitter);
+  for (pid_t e : emitters)
+    reap(e);
   ::_exit(failed);
 }
 
@@ -2416,10 +2433,18 @@ void CompilerInstance::typeCheckForForkedModuleEmission(
     return false;
   });
   forEachSourceFile([&](SourceFile &SF) {
-    performTypeChecking(SF);
+    if (fork_shared::inPart(SF.getFilename()))
+      performTypeChecking(SF);
     return false;
   });
-  finishTypeChecking();
+  // finishTypeChecking() visits primaries only, and there are none here.
+  forEachSourceFile([&](SourceFile &SF) {
+    if (fork_shared::inPart(SF.getFilename()))
+      performWholeModuleTypeChecking(SF);
+    loadDerivativeConfigurations(SF);
+    return false;
+  });
+  handleOSLogStringSectionName(*getMainModule());
 }
 
 void CompilerInstance::performSema() {

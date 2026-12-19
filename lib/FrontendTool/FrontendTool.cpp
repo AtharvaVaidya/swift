@@ -2793,7 +2793,10 @@ static int emitModuleForFork(CompilerInstance &Instance, StringRef path) {
   });
   if (Instance.performSILProcessing(SMp))
     return 1;
-  SM->serialize();
+  // The pipeline's SerializeSIL pass already wrote it; writing again would
+  // drop the serialized SIL that pass strips afterwards.
+  if (!SM->isSerialized())
+    SM->serialize();
   fork_shared::phaseMark("module emitted");
   return Instance.getASTContext().hadError() ? 1 : 0;
 }
@@ -2983,6 +2986,7 @@ static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
 int swift::performFrontend(ArrayRef<const char *> Args,
                            const char *Argv0, void *MainAddr,
                            FrontendObserver *observer) {
+  fork_shared::phaseMark("process start");
   ForkEmitModuleHook = emitModuleForFork;
   INITIALIZE_LLVM();
   llvm::EnablePrettyStackTraceOnSigInfoForThisThread();
