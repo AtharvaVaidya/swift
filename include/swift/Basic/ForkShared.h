@@ -65,6 +65,11 @@ bool inPart(llvm::StringRef filename);
 /// Replace the part file list (a forked emitter building one part).
 void setPartFiles(const char *listPath);
 
+/// The primaries of the job a forked worker came from; treating them as primary
+/// keeps output independent of how files were split among workers.
+void setForkJobPrimaries(const std::vector<std::string> &filenames);
+bool wasForkJobPrimary(llvm::StringRef filename);
+
 /// SWIFT_PHASE_INSTR=<file>: append "<pid> <ppid> <instructions> <stage>"
 /// for each stage a frontend process finishes.
 void phaseMark(const char *stage);

@@ -1801,6 +1801,10 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
         forkTraceFile = files[0]->getFilename().str();
       ::atexit(forkTraceAtExit);
     }
+    std::vector<std::string> jobPrimaries;
+    for (auto *SF : primaries)
+      jobPrimaries.push_back(SF->getFilename().str());
+    fork_shared::setForkJobPrimaries(jobPrimaries);
     PrimaryBufferIDs.clear();
     for (auto *SF : primaries) {
       bool keep = mine.count(SF);

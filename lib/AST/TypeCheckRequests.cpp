@@ -21,6 +21,7 @@
 #include "swift/AST/RequirementSignature.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
+#include "swift/Basic/ForkShared.h"
 #include "swift/AST/TypeLoc.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/Types.h"
@@ -2668,7 +2669,8 @@ UniqueUnderlyingTypeSubstitutionsRequest::evaluate(
       if (!sf)
         return true;
 
-      if (sf->isPrimary())
+      // A forked worker sees the bodies its single parent job would have.
+      if (sf->isPrimary() || fork_shared::wasForkJobPrimary(sf->getFilename()))
         return true;
 
       switch (sf->Kind) {

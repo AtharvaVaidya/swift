@@ -155,6 +155,18 @@ static llvm::StringSet<> *readPartFiles(const char *path) {
 }
 static llvm::StringSet<> *PartFiles = readPartFiles(::getenv("SWIFT_PART_FILES"));
 
+static llvm::StringSet<> *ForkJobPrimaries = nullptr;
+
+void fork_shared::setForkJobPrimaries(const std::vector<std::string> &filenames) {
+  ForkJobPrimaries = new llvm::StringSet<>();
+  for (auto &f : filenames)
+    ForkJobPrimaries->insert(f);
+}
+
+bool fork_shared::wasForkJobPrimary(llvm::StringRef filename) {
+  return ForkJobPrimaries && ForkJobPrimaries->contains(filename);
+}
+
 void fork_shared::setPartFiles(const char *listPath) {
   PartFiles = readPartFiles(listPath);
 }
