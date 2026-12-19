@@ -120,6 +120,48 @@ using namespace swift;
 using namespace irgen;
 using namespace llvm;
 
+// Stage counters (measurement only): with SWIFT_BASELINE_PHASES=<file>, retired instructions of
+// this process per LLVM stage, appended as one cumulative JSON line after every object.
+#include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+namespace {
+struct BLPhases {
+  static bool on() { static bool v = ::getenv("SWIFT_BASELINE_PHASES") != nullptr; return v; }
+  static uint64_t now() {
+#ifdef __APPLE__
+    rusage_info_v4 ri;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) return ri.ri_instructions;
+#endif
+    return 0;
+  }
+  enum { Pre, Hash, Opt, Split, Rest, Merge, Stock, Out, N };
+  static uint64_t *acc() { static uint64_t a[N + 1]; return a; }
+  static llvm::sys::Mutex &mu() { static llvm::sys::Mutex m; return m; }
+  int k; uint64_t s;
+  explicit BLPhases(int k) : k(k), s(on() ? now() : 0) {}
+  ~BLPhases() { if (on()) { uint64_t e = now(); mu().lock(); acc()[k] += e - s; mu().unlock(); } }
+  static void first() {
+    if (!on()) return;
+    mu().lock(); if (!acc()[N]) { acc()[N] = 1; acc()[Pre] = now(); } mu().unlock();
+  }
+  static void dump() {
+    if (!on()) return;
+    static const char *nm[] = {"pre", "hash", "opt", "split", "rest", "merge", "stock", "out"};
+    mu().lock();
+    std::error_code EC;
+    llvm::raw_fd_ostream L(::getenv("SWIFT_BASELINE_PHASES"), EC, llvm::sys::fs::OF_Append);
+    if (!EC) {
+      L << "{\"pid\":" << (uint64_t)getpid() << ",\"total\":" << now();
+      for (int i = 0; i < N; i++) L << ",\"" << nm[i] << "\":" << acc()[i];
+      L << "}\n";
+    }
+    mu().unlock();
+  }
+};
+} // namespace
+
 #define DEBUG_TYPE "irgen"
 
 static cl::opt<bool> DisableObjCARCContract(
@@ -795,9 +837,12 @@ bool swift::performLLVM(const IRGenOptions &Opts, DiagnosticEngine &Diags,
                         llvm::vfs::OutputBackend &Backend,
                         UnifiedStatsReporter *Stats) {
 
+  BLPhases::first();
+  SWIFT_DEFER { BLPhases::dump(); };
   if (Opts.UseIncrementalLLVMCodeGen && HashGlobal) {
     // Check if we can skip the llvm part of the compilation if we have an
     // existing object file which was generated from the same llvm IR.
+    BLPhases blp(BLPhases::Hash);
     auto hash = getHashOfModule(Opts, Module);
 
     LLVM_DEBUG(
@@ -865,8 +910,11 @@ bool swift::performLLVM(const IRGenOptions &Opts, DiagnosticEngine &Diags,
           Ctxt.getDiagnosticHandler();
   Ctxt.setDiagnosticHandler(std::make_unique<SwiftDiagnosticHandler>(Opts));
 
-  performLLVMOptimizations(Opts, Diags, DiagMutex, Module, TargetMachine, FS,
-                           OutputFile ? &OutputFile->getOS() : nullptr);
+  {
+    BLPhases blp(BLPhases::Opt);
+    performLLVMOptimizations(Opts, Diags, DiagMutex, Module, TargetMachine, FS,
+                             OutputFile ? &OutputFile->getOS() : nullptr);
+  }
 
   if (Stats) {
     if (DiagMutex)
@@ -937,7 +985,11 @@ bool swift::compileAndWriteLLVM(
     if (opts.OutputKind == IRGenOutputKind::ObjectFile && !casid)
       if (const char *blCache = ::getenv("SWIFT_BASELINE_CACHE")) {
         std::string baseObj, blStats;
-        bool accepted = swift_baseline::split(*module, blCache, baseObj, blStats);
+        bool accepted;
+        {
+          BLPhases blp(BLPhases::Split);
+          accepted = swift_baseline::split(*module, blCache, baseObj, blStats);
+        }
         if (!accepted)
           if (const char *blLog = ::getenv("SWIFT_BASELINE_LOG")) {
             std::error_code EC;
@@ -953,11 +1005,19 @@ bool swift::compileAndWriteLLVM(
             diagnoseSync(diags, diagMutex, SourceLoc(), diag::error_codegen_init_fail);
             return true;
           }
-          EP.run(*module);
+          {
+            BLPhases blp(BLPhases::Rest);
+            EP.run(*module);
+          }
           std::string err;
-          std::string merged = swift_baseline::merge(std::string(rest.data(), rest.size()), baseObj, err);
+          std::string merged;
+          {
+            BLPhases blp(BLPhases::Merge);
+            merged = swift_baseline::merge(std::string(rest.data(), rest.size()), baseObj, err);
+          }
           if (merged.empty())
             llvm::report_fatal_error(llvm::Twine("baseline object merge failed: ") + err);
+          BLPhases blp(BLPhases::Out);
           out << merged;
           if (const char *blLog = ::getenv("SWIFT_BASELINE_LOG")) {
             std::error_code EC;
@@ -983,7 +1043,10 @@ bool swift::compileAndWriteLLVM(
       return true;
     }
 
-    EmitPasses.run(*module);
+    {
+      BLPhases blp(BLPhases::Stock);
+      EmitPasses.run(*module);
+    }
     break;
   }
   }

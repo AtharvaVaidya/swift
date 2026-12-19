@@ -16,6 +16,7 @@
 //        writes <outdir>/<name>.base.o (accepted functions), <name>.rest.o (everything
 //        else via the regular -O0 pipeline), optional <name>.full.o, and prints JSON stats.
 #include "BaselineStencil.h"
+#include "BaselineObject.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallString.h"
@@ -528,8 +529,17 @@ static std::string printFn(Function *F) {
   }
   std::string extra = "|" + F->getAttributes().getAsString(AttributeList::FunctionIndex);
   std::set<Type *> seen;
+  // struct types an attribute names (byval, sret, elementtype, ...): the text has only the name
+  auto attrTypes = [&](AttributeList AL) {
+    for (unsigned i : AL.indexes())
+      for (Attribute A : AL.getAttributes(i))
+        if (A.isTypeAttribute() && A.getValueAsType()) structSig(A.getValueAsType(), extra, seen);
+  };
   structSig(F->getFunctionType(), extra, seen);
+  attrTypes(F->getAttributes());
   for (auto &BB : *F) for (auto &I : BB) {
+    if (auto *CB = dyn_cast<CallBase>(&I)) attrTypes(CB->getAttributes());
+    if (auto *AI = dyn_cast<AllocaInst>(&I)) structSig(AI->getAllocatedType(), extra, seen);
     structSig(I.getType(), extra, seen);
     for (auto &O : I.operands()) structSig(O->getType(), extra, seen);
     if (auto *CB = dyn_cast<CallBase>(&I)) { extra += "|" + CB->getAttributes().getFnAttrs().getAsString(); structSig(CB->getFunctionType(), extra, seen); }
@@ -826,6 +836,13 @@ struct FuncOut {
   uint32_t enc;
 };
 
+// Process-wide lookup state for stable keys (see Emitter::Key). Guarded by the lock split() holds.
+static std::unordered_map<std::string, uint32_t> gCanonId;  // canonical text -> number (from 1)
+struct StableHit { const Stencil *st; bool buildFailed; };
+static std::unordered_map<std::string, StableHit> gStable;  // stable key -> what the full lookup found
+static std::unordered_map<std::string, std::string> gStableText; // SWIFT_BASELINE_CHECK_KEYS: stable key -> text at first use
+static uint64_t gStableHits = 0;
+
 struct Emitter {
   Module &M;
   const DataLayout &DL;
@@ -834,6 +851,7 @@ struct Emitter {
   std::vector<std::pair<std::string, Function *>> *todo;
   std::unordered_map<std::string, const Stencil *> fast; // fast key -> stencil
   std::unordered_map<std::string, std::string> pendingFast; // gen mode: fast -> stable key
+  std::unordered_map<std::string, std::string> fastText;    // SWIFT_BASELINE_CHECK_KEYS: fast key -> text at first use
   std::map<std::string, unsigned> reasons;
   uint64_t stats_insts = 0;
   double missTime = 0; uint64_t misses = 0;
@@ -841,36 +859,136 @@ struct Emitter {
   Emitter(Module &M, StencilGen &SG, bool gen, std::vector<std::pair<std::string, Function *>> *todo)
       : M(M), DL(M.getDataLayout()), SG(SG), genMode(gen), todo(todo) {}
 
-  // Fast in-process key for an instruction's stencil
-  std::string fastKey(Instruction *I) {
-    std::string k;
-    auto add = [&](const void *p) { k.append((const char *)&p, sizeof(p)); };
-    k.push_back((char)I->getOpcode());
-    add(I->getType());
+  // A stencil is found through a key made of the instruction's own state and the identity of the
+  // types, attribute lists, constants and intrinsics it names. Two forms are built side by side:
+  //   f  identities are pointers: good inside one module (one LLVMContext); as before
+  //   s  identities are numbers given to canonical text: good for the whole process, so a later
+  //      module of the same compiler process finds the stencil without building and printing
+  //      the stencil function again
+  // `stable` goes false when something named has no canonical text here; then only f is used.
+  struct Key { std::string f, s; bool stable = true; };
+  DenseMap<const void *, uint32_t> idOf; // this module: pointer -> number of its canonical text (0: none)
+  template <class Text> uint32_t canonId(const void *p, Text text) {
+    auto it = idOf.find(p);
+    if (it != idOf.end()) return it->second;
+    std::string t; uint32_t id = 0;
+    if (text(t)) id = gCanonId.try_emplace(std::move(t), (uint32_t)gCanonId.size() + 1).first->second;
+    idOf[p] = id;
+    return id;
+  }
+  static void typeText(Type *T, std::string &t) {
+    { raw_string_ostream os(t); T->print(os); }
+    t += "|";
+    std::set<Type *> seen;
+    structSig(T, t, seen);
+    t += "|";
+  }
+  static void attrText(AttributeList AL, std::string &t) {
+    std::set<Type *> seen;
+    for (unsigned i : AL.indexes()) {
+      t += std::to_string(i) + "=" + AL.getAsString(i) + ";";
+      for (Attribute A : AL.getAttributes(i))
+        if (A.isTypeAttribute() && A.getValueAsType()) structSig(A.getValueAsType(), t, seen);
+    }
+    t += "|";
+  }
+  static void kRaw(Key &k, const void *d, size_t n) { k.f.append((const char *)d, n); k.s.append((const char *)d, n); }
+  static void kByte(Key &k, char c) { k.f.push_back(c); k.s.push_back(c); }
+  static void kId(Key &k, const void *p, uint32_t id) {
+    k.f.append((const char *)&p, sizeof(p));
+    if (!id) k.stable = false;
+    k.s.append((const char *)&id, sizeof(id));
+  }
+  void kType(Key &k, Type *T) { kId(k, T, canonId(T, [&](std::string &t) { t = "T:"; typeText(T, t); return true; })); }
+  void kAttrs(Key &k, AttributeList AL) {
+    const void *p = AL.getRawPointer();
+    if (!p) { kId(k, p, 0xFFFFFFFFu); return; } // the empty list
+    kId(k, p, canonId(p, [&](std::string &t) { t = "A:"; attrText(AL, t); return true; }));
+  }
+  void kConst(Key &k, Value *V) {
+    kId(k, V, canonId(V, [&](std::string &t) {
+      auto *CI = dyn_cast<ConstantInt>(V);
+      if (!CI) return false; // metadata and other kept operands: no canonical text, fast key only
+      t = "C:"; typeText(CI->getType(), t);
+      SmallString<40> d; CI->getValue().toString(d, 16, false); t += d.str();
+      return true;
+    }));
+  }
+  void kIntrinsic(Key &k, Function *CF) {
+    kId(k, CF, canonId(CF, [&](std::string &t) {
+      t = "I:" + CF->getName().str() + "|"; typeText(CF->getFunctionType(), t); attrText(CF->getAttributes(), t);
+      return true;
+    }));
+  }
+  void kAsm(Key &k, InlineAsm *IA) {
+    kId(k, IA, canonId(IA, [&](std::string &t) {
+      t = "S:" + IA->getAsmString().str(); t.push_back('\1'); t += IA->getConstraintString().str(); t.push_back('\1');
+      t.push_back(IA->hasSideEffects() ? '1' : '0'); t.push_back(IA->isAlignStack() ? '1' : '0');
+      t.push_back(IA->canThrow() ? '1' : '0'); t += std::to_string((int)IA->getDialect()) + "|";
+      typeText(IA->getFunctionType(), t);
+      return true;
+    }));
+  }
+  // what the entry, return and tail stencils take from the function: type, return and parameter attributes, convention
+  void kFn(Key &k, Function &Fn) {
+    kType(k, Fn.getFunctionType());
+    AttributeList AL = Fn.getAttributes();
+    SmallVector<AttributeSet, 12> ps;
+    for (unsigned i = 0; i < Fn.arg_size(); i++) ps.push_back(AL.getParamAttrs(i));
+    kAttrs(k, AttributeList::get(Fn.getContext(), AttributeSet(), AL.getRetAttrs(), ps));
+    kByte(k, (char)Fn.getCallingConv());
+  }
+
+  // Key for an instruction's stencil
+  void instKey(Instruction *I, Key &k) {
+    kByte(k, (char)I->getOpcode());
+    kType(k, I->getType());
     SmallVector<OpMode, 8> plan;
     planOperands(I, plan);
     for (unsigned i = 0; i < plan.size(); i++) {
-      k.push_back((char)plan[i]);
+      kByte(k, (char)plan[i]);
       Value *o = I->getOperand(i);
-      add(o->getType());
-      if (plan[i] == M_KEEP) add(o);
+      kType(k, o->getType());
+      if (plan[i] == M_KEEP) kConst(k, o);
       if (plan[i] == M_CALLEE) {
         auto *CF = dyn_cast<Function>(o);
-        if (CF && CF->isIntrinsic()) add(CF); else if (isa<InlineAsm>(o)) add(o);
-        else { add(CF ? (void*)(uintptr_t)CF->getCallingConv() : nullptr); }
+        if (CF && CF->isIntrinsic()) kIntrinsic(k, CF); else if (auto *IA = dyn_cast<InlineAsm>(o)) kAsm(k, IA);
+        else { uint64_t cc = CF ? (uint64_t)CF->getCallingConv() : 0; kRaw(k, &cc, sizeof(cc)); }
       }
     }
-    if (auto *C = dyn_cast<CmpInst>(I)) k.push_back((char)C->getPredicate());
+    if (auto *C = dyn_cast<CmpInst>(I)) kByte(k, (char)C->getPredicate());
     if (auto *CB = dyn_cast<CallBase>(I)) {
-      add(CB->getFunctionType()); add(CB->getAttributes().getRawPointer());
-      k.push_back((char)CB->getCallingConv());
+      kType(k, CB->getFunctionType()); kAttrs(k, CB->getAttributes());
+      kByte(k, (char)CB->getCallingConv());
     }
-    if (auto *L = dyn_cast<LoadInst>(I)) k.push_back(L->isVolatile());
-    if (auto *S = dyn_cast<StoreInst>(I)) k.push_back(S->isVolatile());
-    if (auto *G = dyn_cast<GetElementPtrInst>(I)) add(G->getSourceElementType());
-    if (auto *E = dyn_cast<ExtractValueInst>(I)) for (unsigned x : E->indices()) k.append((char*)&x, 4);
-    if (auto *E = dyn_cast<InsertValueInst>(I)) for (unsigned x : E->indices()) k.append((char*)&x, 4);
-    return k;
+    // State the stencil's copy of the instruction keeps besides its operands. The list is the one
+    // the IR itself uses to tell two instructions apart (Instruction::hasSameSpecialState), minus
+    // what opStencil normalises away (alignment of plain loads and stores, tail-call kind, flags).
+    auto addU = [&](uint64_t v) { kRaw(k, &v, sizeof(v)); };
+    if (auto *L = dyn_cast<LoadInst>(I)) {
+      kByte(k, L->isVolatile()); kByte(k, (char)L->getOrdering()); kByte(k, (char)L->getSyncScopeID());
+      if (L->isAtomic()) addU(L->getAlign().value());
+    }
+    if (auto *S = dyn_cast<StoreInst>(I)) {
+      kByte(k, S->isVolatile()); kByte(k, (char)S->getOrdering()); kByte(k, (char)S->getSyncScopeID());
+      if (S->isAtomic()) addU(S->getAlign().value());
+    }
+    if (auto *R = dyn_cast<AtomicRMWInst>(I)) {
+      kByte(k, (char)R->getOperation()); kByte(k, R->isVolatile()); kByte(k, (char)R->getOrdering());
+      kByte(k, (char)R->getSyncScopeID()); addU(R->getAlign().value());
+    }
+    if (auto *X = dyn_cast<AtomicCmpXchgInst>(I)) {
+      kByte(k, X->isVolatile()); kByte(k, X->isWeak()); kByte(k, (char)X->getSuccessOrdering());
+      kByte(k, (char)X->getFailureOrdering()); kByte(k, (char)X->getSyncScopeID()); addU(X->getAlign().value());
+    }
+    if (auto *Fe = dyn_cast<FenceInst>(I)) { kByte(k, (char)Fe->getOrdering()); kByte(k, (char)Fe->getSyncScopeID()); }
+    if (auto *A = dyn_cast<AllocaInst>(I)) {
+      kType(k, A->getAllocatedType()); addU(A->getAlign().value()); kByte(k, A->isUsedWithInAlloca()); kByte(k, A->isSwiftError());
+    }
+    if (auto *SV = dyn_cast<ShuffleVectorInst>(I)) for (int x : SV->getShuffleMask()) kRaw(k, &x, 4);
+    if (auto *G = dyn_cast<GetElementPtrInst>(I)) kType(k, G->getSourceElementType());
+    if (auto *E = dyn_cast<ExtractValueInst>(I)) for (unsigned x : E->indices()) kRaw(k, &x, 4);
+    if (auto *E = dyn_cast<InsertValueInst>(I)) for (unsigned x : E->indices()) kRaw(k, &x, 4);
   }
 
   // keep the scratch module tiny outside gen mode: printing walks the whole module
@@ -879,21 +997,67 @@ struct Emitter {
   }
   // look up (or in gen mode, request) the stencil for a stable-key builder
   template <class Build>
-  const Stencil *lookup(const std::string &fk, Build build, std::string &why) {
+  const Stencil *lookup(const Key &K, Build build, std::string &why) {
+    const std::string &fk = K.f;
     auto it = fast.find(fk);
     static Stencil dummy = [] { Stencil d; d.ok = true; return d; }();
+    static const bool checkKeys = getenv("SWIFT_BASELINE_CHECK_KEYS") != nullptr;
+    // Stable keys are off while a process fills the cache: what a key finds changes as stencils are added.
+    static const bool stableOn = !getenv("SWIFT_BASELINE_GEN") && !getenv("SWIFT_BASELINE_NO_STABLE_KEYS");
+    const bool useStable = stableOn && !genMode && K.stable;
+    auto textNow = [&]() {
+      bool ok2;
+      Function *SF2 = build(ok2);
+      std::string t = ok2 ? printFn(SF2) : std::string("!build");
+      SF2->eraseFromParent();
+      if (!genMode) dropDeadDecls();
+      return t;
+    };
+    if (checkKeys && it != fast.end()) {
+      // Self-check (slow, test runs only): a key must determine the text of the stencil function.
+      // Build the function again for this use and compare with the text of the key's first use.
+      std::string t = textNow();
+      if (fastText[fk] != t) {
+        errs() << "baseline: one fast key, two stencil functions\n--- first\n" << fastText[fk] << "\n--- now\n" << t << "\n";
+        abort();
+      }
+    }
     if (it != fast.end()) { if (!it->second && genMode) return &dummy; if (!it->second) why = "stencil pending"; else if (!it->second->ok) why = "stencil: " + it->second->why; return it->second && it->second->ok ? it->second : nullptr; }
+    if (useStable) {
+      auto st = gStable.find(K.s);
+      if (st != gStable.end()) {
+        if (checkKeys) {
+          std::string t = textNow();
+          if (gStableText[K.s] != t) {
+            errs() << "baseline: one stable key, two stencil functions\n--- first\n" << gStableText[K.s] << "\n--- now\n" << t << "\n";
+            abort();
+          }
+          fastText[fk] = std::move(t);
+        }
+        gStableHits++;
+        const Stencil *c = st->second.st;
+        fast[fk] = c;
+        if (!c) { why = st->second.buildFailed ? "stencil build" : "stencil missing"; return nullptr; }
+        if (!c->ok) why = "stencil: " + c->why;
+        return c->ok ? c : nullptr;
+      }
+    }
+    auto remember = [&](const Stencil *c, bool buildFailed) { if (useStable) gStable[K.s] = {c, buildFailed}; };
     double tm0 = cpuNow();
     struct Acc { double &t; double t0; ~Acc() { t += cpuNow() - t0; } } acc{missTime, tm0};
     misses++;
     bool ok;
     Function *SF = build(ok);
-    if (!ok || verifyFunction(*SF, nullptr)) { SF->eraseFromParent(); fast[fk] = nullptr; why = "stencil build"; return nullptr; }
+    if (checkKeys) { fastText[fk] = ok ? printFn(SF) : std::string("!build"); if (useStable) gStableText[K.s] = fastText[fk]; }
+    if (!ok) { SF->eraseFromParent(); fast[fk] = nullptr; remember(nullptr, true); why = "stencil build"; return nullptr; }
     std::string key = printFn(SF);
-    if (Stencil *c = cacheFind(key)) {
+    Stencil *c = cacheFind(key);
+    // A text found in the cache was verified when its stencil was built; only new text is verified.
+    if (!c && verifyFunction(*SF, nullptr)) { SF->eraseFromParent(); fast[fk] = nullptr; remember(nullptr, true); why = "stencil build"; return nullptr; }
+    if (c) {
       SF->eraseFromParent();
       if (!genMode) dropDeadDecls();
-      fast[fk] = c;
+      fast[fk] = c; remember(c, false);
       if (!c->ok) why = "stencil: " + c->why;
       return c->ok ? c : nullptr;
     }
@@ -905,7 +1069,7 @@ struct Emitter {
     }
     SF->eraseFromParent();
     dropDeadDecls();
-    fast[fk] = nullptr;
+    fast[fk] = nullptr; remember(nullptr, false);
     why = "stencil missing";
     return nullptr;
   }
@@ -1086,7 +1250,8 @@ struct Emitter {
     // swifterror in/out holes come after results in the stencil (their hole index was
     // assigned in operand order); the stencil stores back to the same hole index.
     if (holes.size() > SENT_MAX) { why = "too many holes"; return false; }
-    std::string fk = fastKey(I);
+    Key fk;
+    instKey(I, fk);
     const Stencil *S = lookup(fk, [&](bool &ok) { return SG.opStencil(I, ok); }, why);
     if (!S) return false;
     place(S, holes, callee);
@@ -1143,6 +1308,18 @@ struct Emitter {
     }
     if (Fn.hasPersonalityFn() || Fn.hasPrefixData() || Fn.hasPrologueData() || Fn.isVarArg() || Fn.hasSection())
       return fail("function attrs");
+    // Attributes that make the regular code generator add code this emitter does not write
+    // (stack canaries, sanitizer and instrumentation hooks, pointer signing, ...): regular path.
+    if (Fn.hasGC()) return fail("function attrs");
+    for (Attribute::AttrKind k : {Attribute::StackProtect, Attribute::StackProtectReq, Attribute::StackProtectStrong,
+                                  Attribute::SafeStack, Attribute::ShadowCallStack, Attribute::Naked, Attribute::ReturnsTwice,
+                                  Attribute::SanitizeAddress, Attribute::SanitizeHWAddress, Attribute::SanitizeMemTag,
+                                  Attribute::SanitizeMemory, Attribute::SanitizeThread})
+      if (Fn.hasFnAttribute(k)) return fail(k == Attribute::StackProtect || k == Attribute::StackProtectReq || k == Attribute::StackProtectStrong ? "stack protector" : "function attrs");
+    for (const char *k : {"patchable-function-entry", "patchable-function", "instrument-function-entry", "instrument-function-exit",
+                          "instrument-function-entry-inlined", "function-instrument", "fentry-call", "sign-return-address",
+                          "branch-target-enforcement", "ptrauth-returns", "ptrauth-calls", "ptrauth-auth-traps", "ptrauth-indirect-gotos"})
+      if (Fn.hasFnAttribute(k)) return fail("function attrs");
     if (Fn.getAlign() && Fn.getAlign()->value() > 4) return fail("function align");
     // assign slots
     for (Argument &A : Fn.args()) {
@@ -1168,19 +1345,12 @@ struct Emitter {
     }
     tempBase = nslots;
     // entry stencil
-    std::string fnKey;
-    {
-      auto add = [&](const void *p) { fnKey.append((const char *)&p, sizeof(p)); };
-      add(Fn.getFunctionType());
-      AttributeList AL = Fn.getAttributes();
-      SmallVector<AttributeSet, 12> ps;
-      for (unsigned i = 0; i < Fn.arg_size(); i++) ps.push_back(AL.getParamAttrs(i));
-      add(AttributeList::get(Fn.getContext(), AttributeSet(), AL.getRetAttrs(), ps).getRawPointer());
-      fnKey.push_back((char)Fn.getCallingConv());
-    }
-    const Stencil *ent = lookup("entry" + fnKey, [&](bool &ok) { Function *SF = SG.entryStencil(&Fn, ok); gKind[SF] = SK_ENTRY; return SF; }, why);
+    Key entKey, retKey;
+    kRaw(entKey, "entry", 5); kFn(entKey, Fn);
+    kRaw(retKey, "ret", 3); kFn(retKey, Fn);
+    const Stencil *ent = lookup(entKey, [&](bool &ok) { Function *SF = SG.entryStencil(&Fn, ok); gKind[SF] = SK_ENTRY; return SF; }, why);
     if (!ent) return false;
-    const Stencil *ret = lookup("ret" + fnKey, [&](bool &ok) { Function *SF = SG.retStencil(&Fn, ok); gKind[SF] = SK_RET; return SF; }, why);
+    const Stencil *ret = lookup(retKey, [&](bool &ok) { Function *SF = SG.retStencil(&Fn, ok); gKind[SF] = SK_RET; return SF; }, why);
     if (!ret) return false;
     if ((ent->outRegs >> 31) && Fn.getCallingConv() == CallingConv::SwiftTail) return fail("callee-pop stack args");
     // prologue placeholder: 2 + 5 pairs + up to 2 sub + 1 add -> patched after body
@@ -1347,8 +1517,10 @@ struct Emitter {
       }
     }
     if (holes.size() > SENT_MAX) return fail("too many holes");
-    std::string fk = "T" + fastKey(CI);
-    { Function *FnP = F; fk.append((const char *)&FnP, sizeof(FnP)); }
+    Key fk;
+    kByte(fk, 'T'); instKey(CI, fk);
+    // the tail stencil has the enclosing function's signature
+    { Function *FnP = F; fk.f.append((const char *)&FnP, sizeof(FnP)); Key fnk; kFn(fnk, *F); fk.s += fnk.s; if (!fnk.stable) fk.stable = false; }
     const Stencil *S = lookup(fk, [&](bool &ok) { Function *SF = SG.tailStencil(F, CI, ok); gKind[SF] = SK_TAIL; return SF; }, why);
     if (!S) return false;
     if (S->tail < 0) { if (genMode) { afterTail = true; return true; } return fail("tail stencil"); }
@@ -1625,8 +1797,23 @@ struct MachOWriter {
   struct Sym { std::string name; uint8_t type; uint8_t sect; uint16_t desc; uint64_t value; };
   static std::string build(const std::string &TT, std::vector<FuncOut> &fns,
                     std::function<std::string(const GlobalValue *)> nameOf,
-                    std::function<bool(const Function *)> isHidden, std::function<bool(const Function *)> isWeak,
+                    std::function<bool(const Function *)> isHidden, std::function<uint16_t(const Function *)> descOf,
                     std::function<bool(const GlobalValue *)> isWeakRef) {
+    std::vector<swift_baseline::NFunc> nf;
+    nf.reserve(fns.size());
+    for (auto &f : fns) {
+      swift_baseline::NFunc n;
+      n.name = nameOf(f.F); n.hidden = isHidden(f.F); n.desc = descOf(f.F); n.code = f.code; n.unwind = f.enc;
+      for (auto &r : f.rels) n.rels.push_back({r.off, r.kind, r.addend, r.gv ? nameOf(r.gv) : r.name, r.gv && isWeakRef(r.gv)});
+      nf.push_back(std::move(n));
+    }
+    Triple Tr(TT);
+    uint32_t plat = Tr.isSimulatorEnvironment() ? 7 : (Tr.isiOS() ? 2 : 1);
+    VersionTuple V = Tr.getOSVersion();
+    return build(plat, (V.getMajor() << 16) | (V.getMinor().value_or(0) << 8), nf);
+  }
+  static std::string build(uint32_t plat, uint32_t minos, const std::vector<swift_baseline::NFunc> &fns,
+                           const std::vector<swift_baseline::NData> &data = {}) {
     std::vector<uint8_t> text;
     struct RI { int32_t addr; uint32_t info; };
     std::vector<RI> trel;
@@ -1640,19 +1827,31 @@ struct MachOWriter {
     std::map<std::string, bool> weakRef;
     for (auto &f : fns) {
       uint64_t start = text.size();
-      std::string nm = nameOf(f.F);
-      defined.insert(nm);
-      uint8_t type = 0x0e | 0x01 | (isHidden(f.F) ? 0x10 : 0);
-      defs.push_back({nm, type, 1, (uint16_t)(isWeak(f.F) ? 0x80 : 0), start});
-      text.insert(text.end(), (uint8_t *)f.code.data(), (uint8_t *)(f.code.data() + f.code.size()));
-      cu.push_back({start, (uint32_t)(f.code.size() * 4), f.enc});
+      defined.insert(f.name);
+      uint8_t type = f.local ? 0x0e : (0x0e | 0x01 | (f.hidden ? 0x10 : 0));
+      defs.push_back({f.name, type, 1, f.desc, start});
+      text.insert(text.end(), (const uint8_t *)f.code.data(), (const uint8_t *)(f.code.data() + f.code.size()));
+      cu.push_back({start, (uint32_t)(f.code.size() * 4), f.unwind});
       for (auto &r : f.rels) {
-        std::string s = r.gv ? nameOf(r.gv) : r.name;
-        if (r.gv && isWeakRef(r.gv)) weakRef[s] = true;
-        prel.push_back({(uint32_t)(start + r.off), r.kind, r.addend, s});
+        if (r.weakRef) weakRef[r.sym] = true;
+        prel.push_back({(uint32_t)(start + r.off), r.kind, r.addend, r.sym});
       }
     }
-    std::sort(defs.begin(), defs.end(), [](auto &a, auto &b) { return a.name < b.name; });
+    // constant data (section 2, after the code): local symbols only
+    uint32_t cAlign = 1;
+    for (auto &d : data) cAlign = std::max(cAlign, d.align);
+    uint64_t cAddr = (text.size() + cAlign - 1) / cAlign * cAlign;
+    std::vector<uint8_t> cdata;
+    for (auto &d : data) {
+      while (cdata.size() % d.align) cdata.push_back(0);
+      defined.insert(d.name);
+      defs.push_back({d.name, 0x0e, 2, 0, cAddr + cdata.size()});
+      cdata.insert(cdata.end(), d.bytes.begin(), d.bytes.end());
+    }
+    // locals first, then external definitions, each sorted by name
+    std::sort(defs.begin(), defs.end(), [](auto &a, auto &b) { bool la = !(a.type & 1), lb = !(b.type & 1); return la != lb ? la : a.name < b.name; });
+    uint32_t nlocal = 0;
+    for (auto &d : defs) if (!(d.type & 1)) nlocal++;
     std::map<std::string, unsigned> defIdx;
     for (unsigned i = 0; i < defs.size(); i++) defIdx[defs[i].name] = i;
     for (auto &r : prel) if (!defined.count(r.sym) && !undefIdx.count(r.sym)) { undefIdx[r.sym] = 0; }
@@ -1680,10 +1879,12 @@ struct MachOWriter {
     while (strtab.size() % 8) strtab.push_back('\0');
     // layout
     const uint32_t ncmds = 4;
-    uint32_t segCmd = 72 + 2 * 80, buildCmd = 24, symCmd = 24, dysymCmd = 80;
+    const uint32_t nsect = data.empty() ? 2 : 3;
+    uint32_t segCmd = 72 + nsect * 80, buildCmd = 24, symCmd = 24, dysymCmd = 80;
     uint32_t sizeofcmds = segCmd + buildCmd + symCmd + dysymCmd;
     uint32_t off = 32 + sizeofcmds;
     uint32_t textOff = off; off += text.size();
+    uint32_t constOff = textOff + (uint32_t)cAddr; off = data.empty() ? off : constOff + cdata.size();
     off = (off + 7) & ~7u;
     uint32_t cuOff = off; off += cus.size();
     uint32_t trelOff = off; off += trel.size() * 8;
@@ -1696,22 +1897,24 @@ struct MachOWriter {
     auto name16 = [&](const char *s) { char b[16] = {0}; strncpy(b, s, 16); o.append(b, 16); };
     u32(0xFEEDFACF); u32(0x0100000C); u32(0); u32(1); u32(ncmds); u32(sizeofcmds); u32(0x2000); u32(0);
     // LC_SEGMENT_64
-    uint64_t vmsize = ((text.size() + 7) & ~7ull) + cus.size();
-    u32(0x19); u32(segCmd); name16(""); u64(0); u64(vmsize); u64(textOff); u64(cuOff + cus.size() - textOff); u32(7); u32(7); u32(2); u32(0);
+    uint64_t cuAddr = cuOff - textOff;
+    uint64_t vmsize = cuAddr + cus.size();
+    u32(0x19); u32(segCmd); name16(""); u64(0); u64(vmsize); u64(textOff); u64(cuOff + cus.size() - textOff); u32(7); u32(7); u32(nsect); u32(0);
     name16("__text"); name16("__TEXT"); u64(0); u64(text.size()); u32(textOff); u32(2); u32(trelOff); u32(trel.size()); u32(0x80000400); u32(0); u32(0); u32(0);
-    name16("__compact_unwind"); name16("__LD"); u64((text.size() + 7) & ~7ull); u64(cus.size()); u32(cuOff); u32(3); u32(crelOff); u32(crel.size()); u32(0x02000000); u32(0); u32(0); u32(0);
+    if (!data.empty()) {
+      uint32_t lg = 0; while ((1u << lg) < cAlign) lg++;
+      name16("__const"); name16("__TEXT"); u64(cAddr); u64(cdata.size()); u32(constOff); u32(lg); u32(0); u32(0); u32(0); u32(0); u32(0); u32(0);
+    }
+    name16("__compact_unwind"); name16("__LD"); u64(cuAddr); u64(cus.size()); u32(cuOff); u32(3); u32(crelOff); u32(crel.size()); u32(0x02000000); u32(0); u32(0); u32(0);
     // LC_BUILD_VERSION
-    Triple Tr(TT);
-    uint32_t plat = Tr.isSimulatorEnvironment() ? 7 : (Tr.isiOS() ? 2 : 1);
-    VersionTuple V = Tr.getOSVersion();
-    uint32_t minos = (V.getMajor() << 16) | (V.getMinor().value_or(0) << 8);
     u32(0x32); u32(buildCmd); u32(plat); u32(minos); u32(minos); u32(0);
     // LC_SYMTAB
     u32(0x2); u32(symCmd); u32(symOff); u32(nsyms); u32(strOff); u32(strtab.size());
     // LC_DYSYMTAB
-    u32(0xB); u32(dysymCmd); u32(0); u32(0); u32(0); u32(defs.size()); u32(defs.size()); u32(undefs.size());
+    u32(0xB); u32(dysymCmd); u32(0); u32(nlocal); u32(nlocal); u32(defs.size() - nlocal); u32(defs.size()); u32(undefs.size());
     for (int i = 0; i < 12; i++) u32(0);
     o.append((char *)text.data(), text.size());
+    if (!data.empty()) { while (o.size() < constOff) o.push_back('\0'); o.append((char *)cdata.data(), cdata.size()); }
     while (o.size() < cuOff) o.push_back('\0');
     o.append((char *)cus.data(), cus.size());
     for (auto &r : trel) { u32(r.addr); u32(r.info); }
@@ -1790,6 +1993,19 @@ static std::string merge(const std::string &ab, const std::string &bb, std::stri
   for (auto &s : B.sects) bbase = std::max<uint64_t>(bbase, 1ull << s.align);
   bbase = (end + bbase - 1) & ~(bbase - 1);
   uint32_t nA = A.sects.size();
+  // symbols promoted across the split ("___bl.<module>.<original>", private extern) are local again
+  std::map<std::string, std::pair<int, uint32_t>> demoted; // original name -> (0 = A, 1 = B, index)
+  for (int w = 0; w < 2; w++) {
+    auto &V = w ? B.syms : A.syms;
+    for (uint32_t i = 0; i < V.size(); i++) {
+      auto &n = V[i];
+      if (n.name.compare(0, 6, "___bl.") != 0) continue;
+      size_t k = n.name.find('.', 6);
+      if (k == std::string::npos) continue;
+      n.name.erase(0, k + 1);
+      if ((n.type & 0x0e) && (n.type & 0x10)) { n.type &= ~0x11; demoted[n.name] = {w, i}; }
+    }
+  }
   // symbols: locals (A, B), extdefs (A, B), undefs (unified)
   std::vector<NL> out; std::vector<uint32_t> mapA(A.syms.size()), mapB(B.syms.size());
   std::map<std::string, uint32_t> defined;
@@ -1799,6 +2015,14 @@ static std::string merge(const std::string &ab, const std::string &bb, std::stri
   for (uint32_t i = 0; i < A.syms.size(); i++) if (!isExt(A.syms[i])) { mapA[i] = out.size(); out.push_back(A.syms[i]); }
   for (uint32_t i = 0; i < B.syms.size(); i++) if (!isExt(B.syms[i])) { mapB[i] = out.size(); out.push_back(fixB(B.syms[i])); }
   uint32_t nlocal = out.size();
+  // named local definitions (unique names only): an undefined reference in the other object binds to them
+  std::map<std::string, uint32_t> localDef;
+  for (uint32_t i = 0; i < nlocal; i++) {
+    auto &n = out[i];
+    if (n.name.empty() || (n.type & 0xe0) || !(n.type & 0x0e)) continue;
+    auto [it, fresh] = localDef.insert({n.name, i});
+    if (!fresh) it->second = UINT32_MAX;
+  }
   for (uint32_t i = 0; i < A.syms.size(); i++) if (isExt(A.syms[i]) && !isUndef(A.syms[i])) { mapA[i] = out.size(); defined[A.syms[i].name] = out.size(); out.push_back(A.syms[i]); }
   for (uint32_t i = 0; i < B.syms.size(); i++) if (isExt(B.syms[i]) && !isUndef(B.syms[i])) {
     if (defined.count(B.syms[i].name)) { err = "duplicate definition " + B.syms[i].name; return ""; }
@@ -1808,6 +2032,8 @@ static std::string merge(const std::string &ab, const std::string &bb, std::stri
   std::map<std::string, uint32_t> undef;
   auto addUndef = [&](const NL &n) -> uint32_t {
     if (auto d = defined.find(n.name); d != defined.end()) return d->second;
+    if (auto d = demoted.find(n.name); d != demoted.end()) return d->second.first ? mapB[d->second.second] : mapA[d->second.second];
+    if (auto d = localDef.find(n.name); d != localDef.end() && d->second != UINT32_MAX) return d->second; // a local of the other object
     auto u = undef.find(n.name);
     if (u != undef.end()) { if (!(n.desc & 0x40)) out[u->second].desc &= ~0x40; return u->second; } // weak only if all refs are weak
     undef[n.name] = out.size(); out.push_back(n); return out.size() - 1;
@@ -2002,15 +2228,23 @@ static SplitResult splitModule(Module &M_, const std::string &base, bool origNam
     // the name the regular path would give it (private code gets the linker-visible 'l' prefix)
     SmallString<128> s; nameTM->getNameWithPrefix(s, GV, Mg); origName[GV] = s.str().str();
     if (!origNames) {
-      std::string nn = (GV->getName().empty() ? std::string("anon") : GV->getName().str()) + ".bl." + base;
-      GV->setName(nn);
+      // "\1" keeps the name verbatim. "___bl.<base>.<original>": an ordinary external name even when
+      // the original is a linker-private 'l' name; the merge restores <original> and makes it local
+      GV->setName("\1___bl." + base + "." + origName[GV]);
       GV->setLinkage(GlobalValue::ExternalLinkage);
       GV->setVisibility(GlobalValue::HiddenVisibility);
       GV->setDSOLocal(true);
     }
   }
-  std::map<const Function *, std::pair<bool, bool>> fattr; // hidden, weak (before body deletion)
-  for (auto &f : accepted) fattr[f.F] = {f.F->hasHiddenVisibility() || f.F->hasLocalLinkage(), f.F->hasWeakLinkage() || f.F->hasLinkOnceLinkage()};
+  // llvm.used members are marked no-dead-strip, as the regular path does
+  std::set<const GlobalValue *> used;
+  if (auto *U = M_.getNamedGlobal("llvm.used"))
+    if (auto *A = dyn_cast_or_null<ConstantArray>(U->getInitializer()))
+      for (auto &op : A->operands()) used.insert(dyn_cast<GlobalValue>(op->stripPointerCasts()));
+  std::map<const Function *, std::pair<bool, uint16_t>> fattr; // hidden, n_desc (before body deletion)
+  for (auto &f : accepted)
+    fattr[f.F] = {f.F->hasHiddenVisibility() || f.F->hasLocalLinkage(),
+                  (uint16_t)((f.F->hasWeakLinkage() || f.F->hasLinkOnceLinkage() ? 0x80 : 0) | (used.count(f.F) ? 0x20 : 0))};
   auto nameOf = [&](const GlobalValue *GV) -> std::string {
     if (origNames) { auto it = origName.find(GV); if (it != origName.end()) return it->second; }
     SmallString<128> s; Mg.getNameWithPrefix(s, GV, false); return s.str().str();
@@ -2026,10 +2260,14 @@ static SplitResult splitModule(Module &M_, const std::string &base, bool origNam
   // residual module
   for (auto &f : accepted) {
     Function *F = f.F;
+    // A function of default visibility keeps its dso_local flag as it was: the regular code generator
+    // reads the flag to place constants that hold a relative reference to the function
+    // (__TEXT,__const when the target is dso_local, __DATA,__const when it is not).
+    bool wasLocal = F->isDSOLocal();
     F->deleteBody();
     F->setLinkage(GlobalValue::ExternalLinkage);
     F->setVisibility(fattr[F].first ? GlobalValue::HiddenVisibility : GlobalValue::DefaultVisibility);
-    F->setDSOLocal(true);
+    F->setDSOLocal(fattr[F].first ? true : wasLocal);
   }
   R.te = te; R.ts = ts; R.tw = tw; R.baseBytes = baseBytes; R.misses = E.misses; R.missTime = E.missTime;
   return R;
@@ -2051,6 +2289,12 @@ bool split(Module &M, const char *cachePath, std::string &baseObj, std::string &
   if (!loaded) { FLock l(lockPath); loadCache(cachePath); loaded = true; }
   double tc = cpuNow() - t0;
   gLeafMemo.clear();
+  if (const char *fa = getenv("SWIFT_BASELINE_FNATTRS")) { // census (test runs): every distinct set of function attributes
+    static std::set<std::string> seenAttrs;
+    std::string add;
+    for (Function &F : M) if (!F.isDeclaration()) { std::string a = F.getAttributes().getFnAttrs().getAsString(); if (seenAttrs.insert(a).second) add += a + "\n"; }
+    if (!add.empty()) { std::ofstream f(fa, std::ios::app); f << add; }
+  }
   for (Function &F : M) if (F.getFnAttribute("probe-stack").getValueAsString() == "__chkstk_darwin") F.removeFnAttr("probe-stack");
   if (getenv("SWIFT_BASELINE_GEN")) { // fill the cache from this module first (cache building runs)
     std::string TT = M.getTargetTriple().str();
@@ -2070,9 +2314,9 @@ bool split(Module &M, const char *cachePath, std::string &baseObj, std::string &
   SplitResult R = splitModule(M, base, false, -1);
   for (auto &f : M) (void)f;
   baseObj = std::move(R.baseObj);
-  char buf[512];
-  snprintf(buf, sizeof buf, "{\"mod\":\"%s\",\"fns\":%zu,\"insts\":%zu,\"acc_fns\":%zu,\"acc_insts\":%zu,\"t_emit\":%.4f,\"t_split\":%.4f,\"t_write\":%.4f,\"t_cache\":%.4f}",
-           base.c_str(), R.nf, R.ni, R.af, R.ai, R.te, R.ts, R.tw, tc);
+  char buf[1024];
+  snprintf(buf, sizeof buf, "{\"mod\":\"%s\",\"fns\":%zu,\"insts\":%zu,\"acc_fns\":%zu,\"acc_insts\":%zu,\"t_emit\":%.4f,\"t_split\":%.4f,\"t_write\":%.4f,\"t_cache\":%.4f,\"misses\":%llu,\"t_miss\":%.4f,\"stable_hits\":%llu}",
+           base.c_str(), R.nf, R.ni, R.af, R.ai, R.te, R.ts, R.tw, tc, (unsigned long long)R.misses, R.missTime, (unsigned long long)gStableHits);
   stats = buf;
   std::string rj;
   for (auto &[w, p] : R.reasons) {
@@ -2083,6 +2327,7 @@ bool split(Module &M, const char *cachePath, std::string &baseObj, std::string &
   return R.af > 0;
 }
 std::string merge(const std::string &rest, const std::string &base, std::string &err) { return objmerge::merge(rest, base, err); }
+std::string writeObject(uint32_t platform, uint32_t minos, const std::vector<NFunc> &fns, const std::vector<NData> &data) { return MachOWriter::build(platform, minos, fns, data); }
 } // namespace swift_baseline
 
 #ifndef BL_LIBRARY
