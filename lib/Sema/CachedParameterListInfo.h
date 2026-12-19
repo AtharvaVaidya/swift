@@ -50,11 +50,19 @@ getCachedParameterListInfo(ASTContext &ctx,
       }
     });
   }
-  auto &entry =
-      cache.map[{owner, (unsigned(params.size()) << 1) | unsigned(skipCurriedSelf)}];
+  std::pair<const ValueDecl *, unsigned> key = {
+      owner, (unsigned(params.size()) << 1) | unsigned(skipCurriedSelf)};
+  auto found = cache.map.find(key);
+  if (found != cache.map.end())
+    return *found->second;
+  // Building the info evaluates requests that can come back here and grow
+  // the map, so insert only once it is built. The returned reference is to
+  // the heap-allocated info, which does not move when the map grows.
+  auto info =
+      std::make_unique<ParameterListInfo>(params, owner, skipCurriedSelf);
+  auto &entry = cache.map[key];
   if (!entry)
-    entry = std::make_unique<ParameterListInfo>(params, owner,
-                                                skipCurriedSelf);
+    entry = std::move(info);
   return *entry;
 }
 

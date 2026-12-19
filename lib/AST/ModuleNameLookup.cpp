@@ -379,7 +379,9 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
     };
 
     auto &recorder = ctx.evaluator.getDependencyRecorder();
-    const bool recording = recorder.isRecordingEnabled();
+    static const bool noRecordedLookups =
+        ::getenv("SWIFT_NO_RECORDED_LOOKUPS") != nullptr;
+    const bool recording = recorder.isRecordingEnabled() && !noRecordedLookups;
     RecordedImportedLookup *recorded = nullptr;
 
     if constexpr (std::is_same_v<LookupStrategy, LookupByName>) {
@@ -496,6 +498,15 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
 
     if (capturing)
       recorder.endCapture();
+
+    if (recorded) {
+      // Lookups done while visiting the imports can add entries to the map
+      // and move its storage, so find this entry again.
+      auto *again = &getRecordedImportedLookups(ctx)[*filteredKey];
+      if (again != recorded && ::getenv("SWIFT_TRACE_RECORDED_LOOKUP_MOVES"))
+        llvm::errs() << "recorded imported lookup entry moved\n";
+      recorded = again;
+    }
 
     if (cacheable && recorded) {
       ArrayRef<ValueDecl *> found(decls.begin() + importsStart, decls.end());

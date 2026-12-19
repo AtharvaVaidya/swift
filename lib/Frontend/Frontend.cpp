@@ -1679,9 +1679,23 @@ static void forkTraceAtExit() {
             forkTraceWorker, forkTraceFiles, forkTraceSecs(), cpu, forkTraceInstructions());
 }
 
+// Level 1: every declaration's signature. Level 2: types, stored
+// properties and protocol requirements only, leaving function signatures
+// to the workers that need them.
+static unsigned precheckLevel = 1;
 static void precheckDeclSignatures(Decl *D) {
-  if (auto *VD = dyn_cast<ValueDecl>(D))
-    (void)VD->getInterfaceType();
+  if (auto *VD = dyn_cast<ValueDecl>(D)) {
+    bool shape = isa<TypeDecl>(VD) ||
+                 isa<ProtocolDecl>(VD->getDeclContext()) ||
+                 (isa<VarDecl>(VD) && cast<VarDecl>(VD)->hasStorage());
+    // Level 3: like 1, but skip private and fileprivate members that do
+    // not shape a type: only the worker owning that file can use them.
+    bool want = precheckLevel == 1 || shape ||
+                (precheckLevel == 3 &&
+                 VD->getFormalAccess() >= AccessLevel::Internal);
+    if (want)
+      (void)VD->getInterfaceType();
+  }
   if (auto *IDC = dyn_cast<IterableDeclContext>(D))
     for (auto *member : IDC->getMembers())
       precheckDeclSignatures(member);
@@ -1702,7 +1716,8 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
   bool trace = ::getenv("SWIFT_FORK_TRACE");
   if (trace)
     ::fprintf(stderr, "[fork-trace] imports resolved at %.2fs\n", forkTraceSecs());
-  if (::getenv("SWIFT_FORK_PRECHECK")) {
+  if (const char *level = ::getenv("SWIFT_FORK_PRECHECK")) {
+    precheckLevel = ::atoi(level) >= 2 && ::atoi(level) <= 3 ? ::atoi(level) : 1;
     FrontendStatsTracer tracer(getStatsReporter(), "fork-precheck");
     forEachSourceFile([&](SourceFile &SF) {
       for (auto *D : SF.getTopLevelDecls())
