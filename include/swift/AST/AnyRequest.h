@@ -64,12 +64,12 @@ struct AnyRequestVTable {
   };
 
   const uint64_t typeID;
-  const std::function<hash_code(const void *)> getHash;
-  const std::function<bool(const void *, const void *)> isEqual;
-  const std::function<void(const void *, llvm::raw_ostream &)> simpleDisplay;
-  const std::function<void(const void *, DiagnosticEngine &)> diagnoseCycle;
-  const std::function<void(const void *, DiagnosticEngine &)> noteCycleStep;
-  const std::function<SourceLoc(const void *)> getNearestLoc;
+  hash_code (*const getHash)(const void *);
+  bool (*const isEqual)(const void *, const void *);
+  void (*const simpleDisplay)(const void *, llvm::raw_ostream &);
+  void (*const diagnoseCycle)(const void *, DiagnosticEngine &);
+  void (*const noteCycleStep)(const void *, DiagnosticEngine &);
+  SourceLoc (*const getNearestLoc)(const void *);
 
   template <typename Request>
   static const AnyRequestVTable *get() {
@@ -246,11 +246,24 @@ class ActiveRequest final : public AnyRequestBase<ActiveRequest> {
   /// Pointer to the request stored on the stack.
   const void *storage;
 
+  /// The value of hash_value() for this request. It is computed once, since
+  /// the evaluator hashes each active request when it starts and again when
+  /// it finishes.
+  unsigned hash;
+
   /// Creates an \c ActiveRequest without storage.
   explicit ActiveRequest(StorageKind storageKind)
-      : AnyRequestBase(/*vtable*/ nullptr, storageKind) {}
+      : AnyRequestBase(/*vtable*/ nullptr, storageKind), storage(nullptr),
+        hash(1) {}
 
   const void *getRawStorage() const { return storage; }
+
+  /// Whether both refer to the same request object, which makes them equal.
+  bool isSameObject(const ActiveRequest &other) const {
+    return storage == other.storage &&
+           vtableAndKind.getOpaqueValue() ==
+               other.vtableAndKind.getOpaqueValue();
+  }
 
 public:
   /// Creates a new \c ActiveRequest referencing a concrete request on the
@@ -259,6 +272,7 @@ public:
   explicit ActiveRequest(const Request &request)
       : AnyRequestBase(AnyRequestVTable::get<Request>(), StorageKind::Normal) {
     storage = &request;
+    hash = hash_value(*this);
   }
 };
 
@@ -275,9 +289,13 @@ namespace llvm {
       return ActiveRequest(ActiveRequest::StorageKind::Tombstone);
     }
     static unsigned getHashValue(const ActiveRequest &request) {
-      return hash_value(request);
+      return request.hash;
     }
     static bool isEqual(const ActiveRequest &lhs, const ActiveRequest &rhs) {
+      if (lhs.isSameObject(rhs))
+        return true;
+      if (lhs.hash != rhs.hash)
+        return false;
       return lhs == rhs;
     }
   };
