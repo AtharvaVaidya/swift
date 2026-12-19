@@ -582,6 +582,10 @@ public:
   /// 0, or 223 if declarations changed and the daemon must be restarted.
   int applyWarmDeclEdit(const CompilerInvocation &newInvocation);
 
+  /// Warm daemon, between requests: compare the next edit against the file
+  /// as it is now (when only bodies changed), so it is found without parsing.
+  void refreshWarmDiffBase();
+
 private:
   void forkPrimaryWorkersIfRequested();
 

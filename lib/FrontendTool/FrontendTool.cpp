@@ -2899,6 +2899,7 @@ static void learnParkedSILModule() {
                  << " functions\n";
 }
 
+static std::function<void()> afterWarmReply;
 static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
                          std::vector<std::string> &newArgs,
                          std::string &newCwd) {
@@ -2963,6 +2964,8 @@ static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
                                                   : 128 + WTERMSIG(status);
     reply(code);
     learnParkedSILModule();
+    if (afterWarmReply)
+      afterWarmReply();
     if (code == 223) { // the declarations this daemon checked are stale
       ::unlink(socketPath);
       ::_exit(0);
@@ -3201,6 +3204,8 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     if (warmDecls && !::getenv("SWIFT_WARM_NO_LINKLIBS"))
       primeWarmLinkLibraries(Instance->getMainModule());
     std::string warmCwd;
+    if (warmDecls)
+      afterWarmReply = [&] { Instance->refreshWarmDiffBase(); };
     if (runWarmDaemon(warmSocket, Args, warmArgStorage, warmCwd) != 0) {
       Instance->getDiags().diagnose(SourceLoc(), diag::error_open_input_file,
                                     warmSocket, "cannot listen");

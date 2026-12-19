@@ -2053,7 +2053,91 @@ static struct {
   std::vector<uint64_t> hashes;
   std::vector<bool> checked;
   std::vector<size_t> offsets, capacities;
+  // The last text a request compiled (at first, the parked text) and where
+  // its bodies are: a new edit is found by comparing against it.
+  std::string lastText;
+  std::vector<size_t> lastOffsets, lastSizes;
 } WarmDecls;
+
+static void setLastText(StringRef text, const std::vector<ReuseItem> &items) {
+  WarmDecls.lastText = text.str();
+  WarmDecls.lastOffsets.clear();
+  WarmDecls.lastSizes.clear();
+  for (auto &item : items) {
+    WarmDecls.lastOffsets.push_back(item.body.data() - text.data());
+    WarmDecls.lastSizes.push_back(item.body.size());
+  }
+}
+
+/// An edit inside one body of the last text: its items, without parsing the
+/// file. False when the edit reaches outside a single body.
+static bool spliceEditedBody(ASTContext &ctx, unsigned bufferID,
+                             std::vector<ReuseItem> &items,
+                             uint64_t &skeleton) {
+  if (::getenv("SWIFT_WARM_NO_SPLICE") || WarmDecls.lastText.empty())
+    return false;
+  StringRef now = ctx.SourceMgr.getEntireTextForBuffer(bufferID);
+  StringRef last = WarmDecls.lastText;
+  size_t prefix = 0, limit = std::min(now.size(), last.size());
+  while (prefix < limit && now[prefix] == last[prefix])
+    ++prefix;
+  size_t suffix = 0;
+  while (suffix < limit - prefix &&
+         now[now.size() - 1 - suffix] == last[last.size() - 1 - suffix])
+    ++suffix;
+  size_t edited = WarmDecls.lastOffsets.size();
+  if (prefix != now.size() || now.size() != last.size()) {
+    // The changed text, [prefix, last.size() - suffix) of the last text, must
+    // lie strictly inside one body's braces.
+    for (size_t i = 0; i < WarmDecls.lastOffsets.size(); ++i) {
+      size_t open = WarmDecls.lastOffsets[i];
+      size_t close = open + WarmDecls.lastSizes[i] - 1;
+      if (prefix > open && last.size() - suffix <= close) {
+        edited = i;
+        break;
+      }
+    }
+    if (edited == WarmDecls.lastOffsets.size())
+      return false;
+  }
+  ptrdiff_t delta = ptrdiff_t(now.size()) - ptrdiff_t(last.size());
+  if (edited < WarmDecls.lastOffsets.size()) {
+    // The edited body must still be one balanced pair of braces.
+    size_t open = WarmDecls.lastOffsets[edited];
+    size_t end = open + WarmDecls.lastSizes[edited] + delta;
+    Lexer lexer(ctx.LangOpts, ctx.SourceMgr, bufferID, /*Diags=*/nullptr,
+                LexerMode::Swift, HashbangMode::Disallowed,
+                CommentRetentionMode::AttachToNextToken, unsigned(open),
+                unsigned(end));
+    Token tok;
+    int depth = 0;
+    bool closedEarly = false;
+    const char *closedAt = nullptr;
+    do {
+      lexer.lex(tok);
+      if (tok.is(tok::eof))
+        break;
+      if (closedAt)
+        closedEarly = true;
+      if (tok.isAny(tok::l_brace))
+        ++depth;
+      else if (tok.is(tok::r_brace) && --depth == 0)
+        closedAt = tok.getText().data();
+    } while (!closedEarly);
+    if (closedEarly || !closedAt || closedAt != now.data() + end - 1)
+      return false;
+  }
+  items.clear();
+  for (size_t i = 0; i < WarmDecls.lastOffsets.size(); ++i) {
+    size_t at = WarmDecls.lastOffsets[i], size = WarmDecls.lastSizes[i];
+    StringRef body = i == edited ? now.substr(at, size + delta)
+                     : i < edited ? now.substr(at, size)
+                                  : now.substr(at + delta, size);
+    items.push_back({WarmDecls.fns[i], body, StringRef()});
+  }
+  skeleton = WarmDecls.skeleton;
+  return true;
+}
 
 /// Parses \p bufferID on its own, outside the main module.
 static uint64_t scratchParse(ASTContext &ctx, unsigned bufferID,
@@ -2129,6 +2213,7 @@ bool CompilerInstance::prepareWarmDeclDaemon() {
   }
   std::vector<ReuseItem> items;
   WarmDecls.skeleton = scratchParse(*Context, original, items);
+  setLastText(SourceMgr.getEntireTextForBuffer(original), items);
   // A copy of the file with room inside every body, before its closing
   // brace: an edited body then keeps the braces where the declarations
   // (accessor braces, storage and scope ranges) recorded them.
@@ -2196,6 +2281,19 @@ bool CompilerInstance::prepareWarmDeclDaemon() {
   return true;
 }
 
+void CompilerInstance::refreshWarmDiffBase() {
+  if (!WarmDecls.active || ::getenv("SWIFT_WARM_NO_SPLICE"))
+    return;
+  auto file = llvm::MemoryBuffer::getFile(WarmDecls.SF->getFilename());
+  if (!file || (*file)->getBuffer() == WarmDecls.lastText)
+    return;
+  unsigned bufferID = SourceMgr.addNewSourceBuffer(std::move(*file));
+  std::vector<ReuseItem> items;
+  if (scratchParse(*Context, bufferID, items) == WarmDecls.skeleton &&
+      items.size() == WarmDecls.fns.size())
+    setLastText(SourceMgr.getEntireTextForBuffer(bufferID), items);
+}
+
 int CompilerInstance::applyWarmDeclEdit(
     const CompilerInvocation &newInvocation) {
   Invocation.getFrontendOptions() = newInvocation.getFrontendOptions();
@@ -2208,7 +2306,10 @@ int CompilerInstance::applyWarmDeclEdit(
     return 1;
   unsigned bufferID = SourceMgr.addNewSourceBuffer(std::move(*file));
   std::vector<ReuseItem> items;
-  uint64_t skeleton = scratchParse(*Context, bufferID, items);
+  uint64_t skeleton = 0;
+  bool spliced = spliceEditedBody(*Context, bufferID, items, skeleton);
+  if (!spliced)
+    skeleton = scratchParse(*Context, bufferID, items);
   if (skeleton != WarmDecls.skeleton || items.size() != WarmDecls.fns.size()) {
     if (trace)
       llvm::errs() << "[warm] declarations changed; restart the daemon\n";
@@ -2278,7 +2379,8 @@ int CompilerInstance::applyWarmDeclEdit(
   fork_shared::ReuseLocalTypes = !::getenv("SWIFT_REUSE_EMIT_TYPES");
   if (trace)
     llvm::errs() << "[warm] " << emitted << " of " << items.size()
-                 << " bodies changed, " << reparsed << " re-parsed\n";
+                 << " bodies changed, " << reparsed << " re-parsed"
+                 << (spliced ? ", file not parsed" : "") << "\n";
   return 0;
 }
 
