@@ -9,7 +9,29 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include <cstdlib>
 
+#include <fcntl.h>
+#include <libproc.h>
+#include <unistd.h>
+
 using namespace swift;
+
+void fork_shared::phaseMark(const char *stage) {
+  static const char *path = ::getenv("SWIFT_PHASE_INSTR");
+  if (!path)
+    return;
+  struct rusage_info_v4 ru;
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru) != 0)
+    return;
+  char line[256];
+  int n = ::snprintf(line, sizeof line, "%d %d %llu %s\n", (int)getpid(),
+                     (int)getppid(), (unsigned long long)ru.ri_instructions,
+                     stage);
+  int fd = ::open(path, O_WRONLY | O_APPEND | O_CREAT, 0644);
+  if (fd < 0)
+    return;
+  (void)::write(fd, line, n);
+  ::close(fd);
+}
 
 std::atomic<uint64_t> *fork_shared::HelperTable = nullptr;
 size_t fork_shared::HelperTableSlots = 0;

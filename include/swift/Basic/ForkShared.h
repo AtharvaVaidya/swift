@@ -62,6 +62,10 @@ bool claimHelper(llvm::StringRef name);
 /// interface. Only the listed files are type-checked and serialized.
 bool inPart(llvm::StringRef filename);
 
+/// SWIFT_PHASE_INSTR=<file>: append "<pid> <ppid> <instructions> <stage>"
+/// for each stage a frontend process finishes.
+void phaseMark(const char *stage);
+
 } // namespace fork_shared
 } // namespace swift
 

@@ -1740,6 +1740,7 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
     return;
 
   bool trace = ::getenv("SWIFT_FORK_TRACE");
+  fork_shared::phaseMark("imports resolved");
   if (trace)
     ::fprintf(stderr, "[fork-trace] imports resolved at %.2fs\n", forkTraceSecs());
   if (const char *level = ::getenv("SWIFT_FORK_PRECHECK")) {
@@ -1791,6 +1792,7 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
   llvm::errs().flush();
 
   auto becomeWorker = [&](unsigned w, ArrayRef<SourceFile *> files) {
+    fork_shared::phaseMark("worker start");
     llvm::SmallPtrSet<SourceFile *, 16> mine(files.begin(), files.end());
     if (trace) {
       forkTraceWorker = w;
@@ -1824,6 +1826,7 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
   if (emitPath && ForkEmitModuleHook) {
     emitter = ::fork();
     if (emitter == 0) {
+      fork_shared::phaseMark("emitter start");
       if (auto *registry = Context->getPluginLoader().getRegistry())
         registry->detachAfterFork();
       if (auto *stats = getStatsReporter())

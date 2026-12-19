@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/FrontendTool/FrontendTool.h"
+#include "swift/Basic/ForkShared.h"
 #include "llvm/ADT/StringSet.h"
 #include "TBD.h"
 #include "swift/AST/ASTBridging.h"
@@ -811,6 +812,7 @@ bool swift::performCompileStepsPostSema(
     ArrayRef<const char *> CommandLineArgs) {
   const auto &Invocation = Instance.getInvocation();
   const FrontendOptions &opts = Invocation.getFrontendOptions();
+  fork_shared::phaseMark("type-checked");
 
   auto getSILOptions = [&](const PrimarySpecificPaths &PSPs,
                            const std::vector<PrimarySpecificPaths> &auxPSPs) -> SILOptions {
@@ -2107,6 +2109,9 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
     return true;
 
   // Now that we have a single IR Module, hand it over to performLLVM.
+  struct LLVMMark {
+    ~LLVMMark() { fork_shared::phaseMark("LLVM"); }
+  } llvmMark;
   return performLLVM(opts, Instance.getDiags(), nullptr, HashGlobal, IRModule,
                      TargetMachine.get(),
                      Instance.getSourceMgr().getFileSystem(), OutputFilename,
@@ -2133,6 +2138,7 @@ static std::chrono::steady_clock::time_point warmAccepted;
 static bool warmTimes = false;
 static void noteDeserializedForParkedModule(SILModule &M);
 static void warmMark(const char *stage) {
+  fork_shared::phaseMark(stage);
   if (!warmTimes)
     return;
   auto ms = std::chrono::duration<double, std::milli>(
@@ -2788,6 +2794,7 @@ static int emitModuleForFork(CompilerInstance &Instance, StringRef path) {
   if (Instance.performSILProcessing(SMp))
     return 1;
   SM->serialize();
+  fork_shared::phaseMark("module emitted");
   return Instance.getASTContext().hadError() ? 1 : 0;
 }
 
