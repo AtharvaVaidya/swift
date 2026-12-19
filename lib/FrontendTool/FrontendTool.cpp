@@ -3357,6 +3357,7 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     warmMark("exit");
     ::_exit(r);
   }
+  fork_shared::phaseMark("outputs written");
   return r;
 }
 

@@ -13,6 +13,7 @@
 #ifndef SWIFT_SERIALIZATION_DESERIALIZATIONERRORS_H
 #define SWIFT_SERIALIZATION_DESERIALIZATIONERRORS_H
 
+#include "swift/Basic/ForkShared.h"
 #include "ModuleFile.h"
 #include "ModuleFileSharedCore.h"
 #include "ModuleFormat.h"
@@ -741,6 +742,7 @@ public:
 };
 
 class PrettyStackTraceModuleFile : public llvm::PrettyStackTraceEntry {
+  fork_shared::DeserializeScope Scope;
   const char *Action;
   const ModuleFile &MF;
 public:

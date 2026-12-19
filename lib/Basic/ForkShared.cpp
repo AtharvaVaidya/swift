@@ -11,21 +11,38 @@
 
 #include <fcntl.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <unistd.h>
 
 using namespace swift;
+
+uint64_t fork_shared::PhaseScopeTicks[2] = {0, 0};
+thread_local unsigned fork_shared::PhaseScopeDepth[2] = {0, 0};
+bool fork_shared::phaseTimersOn() {
+  static const bool on = ::getenv("SWIFT_PHASE_INSTR") != nullptr;
+  return on;
+}
+uint64_t fork_shared::phaseTicks() { return mach_absolute_time(); }
 
 void fork_shared::phaseMark(const char *stage) {
   static const char *path = ::getenv("SWIFT_PHASE_INSTR");
   if (!path)
     return;
+  static bool registered = false;
+  if (!registered) {
+    registered = true;
+    ::atexit([] { phaseMark("process exit"); });
+  }
   struct rusage_info_v4 ru;
   if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru) != 0)
     return;
   char line[256];
-  int n = ::snprintf(line, sizeof line, "%d %d %llu %s\n", (int)getpid(),
-                     (int)getppid(), (unsigned long long)ru.ri_instructions,
-                     stage);
+  int n = ::snprintf(line, sizeof line, "%d %d %llu %llu %llu %llu %s\n",
+                     (int)getpid(), (int)getppid(),
+                     (unsigned long long)ru.ri_instructions,
+                     (unsigned long long)mach_absolute_time(),
+                     (unsigned long long)PhaseScopeTicks[0],
+                     (unsigned long long)PhaseScopeTicks[1], stage);
   int fd = ::open(path, O_WRONLY | O_APPEND | O_CREAT, 0644);
   if (fd < 0)
     return;

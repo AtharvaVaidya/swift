@@ -12,6 +12,7 @@
 
 #define DEBUG_TYPE "deserialize"
 
+#include "swift/Basic/ForkShared.h"
 #include "DeserializeSIL.h"
 #include "BCReadingExtras.h"
 #include "DeserializationErrors.h"
@@ -717,6 +718,7 @@ SILFunction *SILDeserializer::readSILFunction(DeclID FID,
 llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
     DeclID FID, SILFunction *existingFn, StringRef name, bool declarationOnly,
     bool errorIfEmptyBody, bool forDebugScope) {
+  fork_shared::DeserializeScope deserializeScope;
   // We can't deserialize function bodies after IRGen lowering passes have
   // happened since other definitions in the module will no longer be in
   // canonical SIL form.
@@ -4072,6 +4074,7 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
 
 SILFunction *SILDeserializer::lookupSILFunction(SILFunction *InFunc,
                                                 bool onlyUpdateLinkage) {
+  fork_shared::DeserializeScope deserializeScope;
   StringRef name = InFunc->getName();
   if (!FuncTable)
     return nullptr;
@@ -4195,6 +4198,7 @@ bool SILDeserializer::hasSILFunction(StringRef Name,
 SILFunction *SILDeserializer::lookupSILFunction(StringRef name,
                                                 bool declarationOnly,
                                                 bool byAsmName) {
+  fork_shared::DeserializeScope deserializeScope;
   // If we're looking up the function by its AsmName, check that table.
   if (byAsmName) {
     if (!AsmNameTable)

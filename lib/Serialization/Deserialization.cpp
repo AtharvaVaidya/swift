@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/Basic/ForkShared.h"
 #include "BCReadingExtras.h"
 #include "DeserializationErrors.h"
 #include "ModuleFile.h"
@@ -5761,6 +5762,7 @@ ModuleFile::getDeclChecked(
   auto &declOrOffset = Decls[DID-1];
 
   if (!declOrOffset.isComplete()) {
+    fork_shared::DeserializeScope deserializeScope;
     ++NumDeclsLoaded;
     BCOffsetRAII restoreOffset(DeclTypeCursor);
     if (auto error =
@@ -8401,6 +8403,7 @@ Expected<Type> ModuleFile::getTypeChecked(TypeID TID) {
   if (typeOrOffset.isComplete())
     return typeOrOffset;
 
+  fork_shared::DeserializeScope deserializeScope;
   BCOffsetRAII restoreOffset(DeclTypeCursor);
   if (auto error =
           diagnoseFatalIfNotSuccess(DeclTypeCursor.JumpToBit(typeOrOffset)))
@@ -8591,6 +8594,7 @@ ModuleFile::getClangType(ClangTypeID TID) {
   if (typeOrOffset.isComplete())
     return typeOrOffset;
 
+  fork_shared::DeserializeScope deserializeScope;
   BCOffsetRAII restoreOffset(DeclTypeCursor);
   if (auto error =
           diagnoseFatalIfNotSuccess(DeclTypeCursor.JumpToBit(typeOrOffset)))
@@ -8869,6 +8873,7 @@ ModuleFile::claimLazyConformanceLoaderToken(uint64_t token) {
 void
 ModuleFile::loadAllConformances(const Decl *D, uint64_t contextData,
                           SmallVectorImpl<ProtocolConformance*> &conformances) {
+  fork_shared::DeserializeScope deserializeScope;
   PrettyStackTraceDecl trace("loading conformances for", D);
 
   auto conformanceIDs = claimLazyConformanceLoaderToken(contextData);

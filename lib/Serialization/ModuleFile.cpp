@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/Basic/ForkShared.h"
 #include "ModuleFile.h"
 #include "BCReadingExtras.h"
 #include "DeserializationErrors.h"
@@ -804,6 +805,7 @@ ModuleFile::loadFingerprint(const IterableDeclContext *IDC) const {
 TinyPtrVector<ValueDecl *>
 ModuleFile::loadNamedMembers(const IterableDeclContext *IDC, DeclBaseName N,
                              uint64_t contextData) {
+  fork_shared::DeserializeScope deserializeScope;
   PrettyStackTraceDecl trace("loading members for", IDC->getDecl());
 
   assert(IDC->wasDeserialized());

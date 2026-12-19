@@ -14,6 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/Basic/ForkShared.h"
 #include "CFTypeInfo.h"
 #include "CXXMethodBridging.h"
 #include "ClangDerivedConformances.h"
@@ -9964,6 +9965,7 @@ ClangImporter::Implementation::importDeclImpl(const clang::NamedDecl *ClangDecl,
                                               ImportNameVersion version,
                                               bool &TypedefIsSuperfluous,
                                               bool &HadForwardDeclaration) {
+  fork_shared::ClangImportScope clangImportScope;
   assert(ClangDecl);
 
   // If this decl isn't valid, don't import it. Bail now.

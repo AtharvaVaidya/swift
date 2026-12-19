@@ -66,6 +66,29 @@ bool inPart(llvm::StringRef filename);
 /// for each stage a frontend process finishes.
 void phaseMark(const char *stage);
 
+/// With SWIFT_PHASE_INSTR, the time spent inside the outermost such scope of
+/// each kind (0: Swift module deserialization, 1: Clang import) is added up
+/// and reported with every phase mark.
+bool phaseTimersOn();
+uint64_t phaseTicks();
+extern uint64_t PhaseScopeTicks[2];
+extern thread_local unsigned PhaseScopeDepth[2];
+template <unsigned Kind> struct PhaseScope {
+  uint64_t start = 0;
+  PhaseScope() {
+    if (phaseTimersOn() && PhaseScopeDepth[Kind]++ == 0)
+      start = phaseTicks();
+  }
+  ~PhaseScope() {
+    if (start && --PhaseScopeDepth[Kind] == 0)
+      PhaseScopeTicks[Kind] += phaseTicks() - start;
+    else if (!start && phaseTimersOn())
+      --PhaseScopeDepth[Kind];
+  }
+};
+using DeserializeScope = PhaseScope<0>;
+using ClangImportScope = PhaseScope<1>;
+
 } // namespace fork_shared
 } // namespace swift
 
