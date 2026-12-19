@@ -102,6 +102,9 @@
 #include "llvm/Support/raw_ostream.h"
 
 #if __has_include(<unistd.h>)
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 #include <unistd.h>
 #elif defined(_WIN32)
 #include <process.h>
@@ -2791,6 +2794,11 @@ static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
   if (listener < 0 || ::bind(listener, (sockaddr *)&addr, sizeof(addr)) ||
       ::listen(listener, 8))
     return -1;
+#if defined(__APPLE__)
+  // Requests are someone waiting on a screen: run them (and the children
+  // forked for them) as interactive work.
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   llvm::errs() << "[warm] ready on " << socketPath << "\n";
   while (true) {
     int conn = ::accept(listener, nullptr, nullptr);
@@ -3048,6 +3056,11 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     if (edited.parseArgs(Args, Instance->getDiags(), nullptr, cwd,
                          MainExecutablePath))
       return finishDiagProcessing(1, /*verifierEnabled*/ false);
+    if (const char *pause = ::getenv("SWIFT_WARM_PAUSE")) {
+      // For profiling a request: time to attach a sampler to this child.
+      ::fprintf(stderr, "[warm] child %d\n", (int)::getpid());
+      ::usleep((useconds_t)::atoi(pause) * 1000);
+    }
     warmStart = std::chrono::steady_clock::now();
     warmTimes = ::getenv("SWIFT_WARM_TIMES") != nullptr;
     if (warmTimes)

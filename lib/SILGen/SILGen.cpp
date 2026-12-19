@@ -1305,6 +1305,20 @@ void SILGenModule::emitOrDelayFunction(SILDeclRef constant) {
   assert(!constant.isThunk());
   assert(!constant.isClangImported());
 
+  // Edit-loop reuse with no declaration changed: code the compiler writes
+  // for a declaration of this file (memberwise inits, property accessors,
+  // conformance helpers) is the same as in the running image, which exports
+  // it. Leave it out; references bind to the image's copy.
+  if (fork_shared::ReuseLocalTypes && !constant.hasUserWrittenCode() &&
+      !::getenv("SWIFT_REUSE_SILGEN_ALL")) {
+    auto linkage = constant.getLinkage(ForDefinition);
+    if (linkage == SILLinkage::Public || linkage == SILLinkage::Package)
+      if (auto *DC = constant.getInnermostDeclContext())
+        if (auto *SF = DC->getParentSourceFile())
+          if (SF->isPrimary())
+            return;
+  }
+
   auto emitAfter = lastEmittedFunction;
 
   // Implicit decls may be delayed if they can't be used externally.
