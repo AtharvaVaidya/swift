@@ -267,6 +267,15 @@ SourceLoc extractNearestSourceLoc(const std::tuple<First, Rest...> &value) {
 template<typename Derived, typename Signature, RequestFlags Caching>
 class SimpleRequest;
 
+namespace detail {
+template <typename T, typename = void>
+struct HasDenseMapInfo : std::false_type {};
+template <typename T>
+struct HasDenseMapInfo<
+    T, std::void_t<decltype(llvm::DenseMapInfo<T>::getEmptyKey)>>
+    : std::true_type {};
+} // end namespace detail
+
 template<typename Derived, RequestFlags Caching, typename Output,
          typename ...Inputs>
 class SimpleRequest<Derived, Output(Inputs...), Caching> {
@@ -332,6 +341,18 @@ public:
 
   friend bool operator!=(const SimpleRequest &lhs, const SimpleRequest &rhs) {
     return !(lhs == rhs);
+  }
+
+  /// A hash that is cheaper to compute than hash_value() when every input
+  /// has DenseMapInfo. It only tells apart requests of the same kind, so it
+  /// is meant for maps keyed by a single kind of request that are probed
+  /// very often.
+  friend unsigned getFastHashValue(const SimpleRequest &request) {
+    if constexpr ((detail::HasDenseMapInfo<Inputs>::value && ...))
+      return llvm::DenseMapInfo<std::tuple<Inputs...>>::getHashValue(
+          request.storage);
+    else
+      return hash_value(request);
   }
 
   friend llvm::hash_code hash_value(const SimpleRequest &request) {

@@ -196,7 +196,7 @@ struct RecordedImportedLookup {
   unsigned evaluations = 0;
   bool stored = false;
   std::vector<ValueDecl *> results;
-  std::vector<evaluator::DependencyCollector::Reference> refs;
+  std::vector<evaluator::DependencyRecorder::RecordedItem> refs;
 };
 } // end anonymous namespace
 
@@ -222,11 +222,14 @@ getRecordedImportedLookups(ASTContext &ctx) {
 }
 
 static bool sameReferences(
-    ArrayRef<evaluator::DependencyCollector::Reference> lhs,
-    ArrayRef<evaluator::DependencyCollector::Reference> rhs) {
+    ArrayRef<evaluator::DependencyRecorder::RecordedItem> lhs,
+    ArrayRef<evaluator::DependencyRecorder::RecordedItem> rhs) {
   return std::equal(
       lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
-      evaluator::DependencyCollector::Reference::Info::isEqual);
+      [](const evaluator::DependencyRecorder::RecordedItem &a,
+         const evaluator::DependencyRecorder::RecordedItem &b) {
+        return a.isSameAs(b);
+      });
 }
 
 static bool verifyImportedLookupCache() {
@@ -425,7 +428,7 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
     } else {
     const size_t importsStart = decls.size();
     bool cacheable = filteredKey.has_value();
-    std::vector<evaluator::DependencyCollector::Reference> capturedRefs;
+    std::vector<evaluator::DependencyRecorder::RecordedItem> capturedRefs;
     const bool capturing = recorded && recorded->evaluations > 0 &&
                            recorder.hasActiveReferences();
     if (capturing)

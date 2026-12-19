@@ -172,8 +172,31 @@ void evaluator::DependencyRecorder::recordDependency(
   if (activeRequestReferences.empty())
     return;
 
-  noteAdded(&ref, &ref + 1);
-  activeRequestReferences.back().insert(ref);
+  addReference(ref);
+}
+
+void evaluator::DependencyRecorder::expandInto(
+    FileReferences &file, const RecordedReferences *recorded) {
+  // Expand depth-first, in order, skipping recorded references that were
+  // already expanded into this file: their references are all present.
+  if (!file.expanded.insert(recorded).second)
+    return;
+  SmallVector<std::pair<const RecordedReferences *, size_t>, 16> stack;
+  stack.push_back({recorded, 0});
+  while (!stack.empty()) {
+    auto &top = stack.back();
+    if (top.second == top.first->items.size()) {
+      stack.pop_back();
+      continue;
+    }
+    const auto &item = top.first->items[top.second++];
+    if (item.nested) {
+      if (file.expanded.insert(item.nested).second)
+        stack.push_back({item.nested, 0});
+    } else {
+      file.refs.insert(item.ref);
+    }
+  }
 }
 
 evaluator::DependencyCollector::DependencyCollector(
@@ -219,7 +242,7 @@ void evaluator::DependencyRecorder::enumerateReferencesInFile(
     return;
   }
 
-  for (const auto &ref : entry->getSecond()) {
+  for (const auto &ref : entry->getSecond().refs) {
     switch (ref.kind) {
     case DependencyCollector::Reference::Kind::Empty:
     case DependencyCollector::Reference::Kind::Tombstone:

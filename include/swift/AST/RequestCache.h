@@ -123,6 +123,11 @@ public:
       return 1;
     return hash_value(key.Req);
   }
+  friend unsigned getFastHashValue(const RequestKey &key) {
+    if (key.Kind != StorageKind::Normal)
+      return 1;
+    return getFastHashValue(key.Req);
+  }
 };
 
 template <typename Request>
@@ -155,7 +160,27 @@ public:
   friend llvm::hash_code hash_value(const RequestKey &key) {
     return hash_value(key.Req);
   }
+  friend unsigned getFastHashValue(const RequestKey &key) {
+    return getFastHashValue(key.Req);
+  }
 };
+
+/// Hashes request keys with getFastHashValue().
+template <typename Request>
+struct FastRequestKeyInfo : llvm::DenseMapInfo<RequestKey<Request>> {
+  static unsigned getHashValue(const RequestKey<Request> &key) {
+    return getFastHashValue(key);
+  }
+  static unsigned getHashValue(const Request &request) {
+    return getFastHashValue(request);
+  }
+};
+
+/// The recorded references of each request of one kind.
+template <typename Request>
+using RequestReferencesMap =
+    llvm::DenseMap<RequestKey<Request>, const RecordedReferences *,
+                   FastRequestKeyInfo<Request>>;
 
 } // end namespace
 
@@ -353,19 +378,16 @@ public:
   template <typename Request>
   static PerRequestReferences makeEmpty() {
     using Map =
-        llvm::DenseMap<RequestKey<Request>,
-                       std::vector<DependencyCollector::Reference>>;
+        RequestReferencesMap<Request>;
     return PerRequestReferences(new Map(),
                                 [](void *ptr) { delete static_cast<Map *>(ptr); });
   }
 
   template <typename Request>
-  llvm::DenseMap<RequestKey<Request>,
-                 std::vector<DependencyCollector::Reference>> *
+  RequestReferencesMap<Request> *
   get() const {
     using Map =
-        llvm::DenseMap<RequestKey<Request>,
-                       std::vector<DependencyCollector::Reference>>;
+        RequestReferencesMap<Request>;
     assert(Storage);
     return static_cast<Map *>(Storage);
   }
@@ -392,8 +414,7 @@ class RequestReferences {
       typename Request, typename ZoneTypes = TypeIDZoneTypes<Zone::Name>,      \
       typename std::enable_if<TypeID<Request>::zone == Zone::Name>::type * =   \
           nullptr>                                                             \
-  llvm::DenseMap<RequestKey<Request>,                                          \
-                 std::vector<DependencyCollector::Reference>> *                \
+  RequestReferencesMap<Request> *                \
   getRefs() {                                                                  \
     auto &refs = Name##ZoneRefs;                                               \
     if (refs.empty()) {                                                        \
@@ -410,23 +431,21 @@ class RequestReferences {
 
 public:
   template <typename Request>
-  typename llvm::DenseMap<RequestKey<Request>,
-                          std::vector<DependencyCollector::Reference>>::const_iterator
+  typename RequestReferencesMap<Request>::const_iterator
   find_as(const Request &req) {
     auto *refs = getRefs<Request>();
     return refs->find_as(req);
   }
 
   template <typename Request>
-  typename llvm::DenseMap<RequestKey<Request>,
-                          std::vector<DependencyCollector::Reference>>::const_iterator
+  typename RequestReferencesMap<Request>::const_iterator
   end() {
     auto *refs = getRefs<Request>();
     return refs->end();
   }
 
   template <typename Request>
-  void insert(Request req, std::vector<DependencyCollector::Reference> val) {
+  void insert(Request req, const RecordedReferences *val) {
     auto *refs = getRefs<Request>();
     refs->insert({RequestKey<Request>(std::move(req)),
                   std::move(val)});

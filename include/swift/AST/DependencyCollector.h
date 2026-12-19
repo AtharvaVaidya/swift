@@ -28,6 +28,7 @@ class DeclContext;
 namespace evaluator {
 
 class DependencyRecorder;
+struct RecordedReferences;
 
 /// A \c DependencyCollector defines an abstract write-only buffer of
 /// \c Reference objects. References are added to a collector during the write
