@@ -14,6 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/Basic/ForkShared.h"
 #include "GenStruct.h"
 
 #include "IRGen.h"
@@ -1746,6 +1747,13 @@ const TypeInfo *irgen::getPhysicalStructFieldTypeInfo(IRGenModule &IGM,
 }
 
 void IRGenModule::emitStructDecl(StructDecl *st) {
+  if (fork_shared::ReuseLocalTypes) {
+    if (auto *SF = st->getParentSourceFile())
+      if (SF->isPrimary()) {
+        emitNestedTypeDecls(st->getMembers());
+        return;
+      }
+  }
   bool isEmbedded = st->getASTContext().LangOpts.hasFeature(Feature::Embedded);
   // In embedded mode, generic types are handled via specialization, not
   // eagerly emitted here.
@@ -1766,6 +1774,16 @@ void IRGenModule::maybeEmitOpaqueTypeDecl(OpaqueTypeDecl *opaque) {
 
   if (!opaque->isAvailableDuringLowering())
     return;
+
+  // Edit-loop reuse skipped the body that names this type: its descriptor is
+  // already in the running image, and its underlying type is not known here.
+  if (auto *naming = opaque->getNamingDecl()) {
+    const AbstractFunctionDecl *fn = dyn_cast<AbstractFunctionDecl>(naming);
+    if (auto *storage = dyn_cast<AbstractStorageDecl>(naming))
+      fn = storage->getAccessor(AccessorKind::Get);
+    if (fn && fn->isBodySkipped())
+      return;
+  }
 
   if (IRGen.Opts.EnableAnonymousContextMangledNames) {
     // If we're emitting anonymous context mangled names for debuggability,

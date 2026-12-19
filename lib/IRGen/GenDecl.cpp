@@ -29,6 +29,7 @@
 #include "swift/AST/TypeMemberVisitor.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/ForkShared.h"
 #include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/Mangler.h"
 #include "swift/ClangImporter/ClangModule.h"
@@ -4246,6 +4247,28 @@ IRGenModule::getAddrOfLLVMVariableOrGOTEquivalent(LinkEntity entity) {
       // Imported entities are in a different Swift module, but are emitted
       // on demand and can be referenced directly. Entities in the same
       // source file can also be referenced directly.
+      // An opaque type whose naming body was skipped for edit-loop reuse,
+      // or a type whose metadata wasn't emitted again, is defined in the
+      // running image, not here.
+      if (modSF == entitySF && fork_shared::ReuseLocalTypes &&
+          entity.hasDecl() &&
+          (isa<StructDecl>(entity.getDecl()) ||
+           isa<EnumDecl>(entity.getDecl()) ||
+           isa<ClassDecl>(entity.getDecl())))
+        return indirect();
+      if (modSF == entitySF &&
+          entity.hasDecl() && isa<OpaqueTypeDecl>(entity.getDecl())) {
+        auto *opaque = cast<OpaqueTypeDecl>(entity.getDecl());
+        if (auto *naming = opaque->getNamingDecl()) {
+          const AbstractFunctionDecl *fn =
+              dyn_cast<AbstractFunctionDecl>(naming);
+          if (auto *storage = dyn_cast<AbstractStorageDecl>(naming))
+            fn = storage->getAccessor(AccessorKind::Get);
+          if (fn && fn->isBodySkipped())
+            return indirect();
+        }
+      }
+
       if (clangImportedEntity ||
           modSF == entitySF)
         return direct();
@@ -6585,6 +6608,21 @@ llvm::Constant *IRGenModule::getOrCreateHelperFunction(
       cast<llvm::Constant>(
           Module.getOrInsertFunction(fnName, fnTy).getCallee());
 
+  // Forked workers of one frontend: define each shared helper only once.
+  bool claimed = false;
+  if (fork_shared::HelperTable && !optionalLinkageOverride) {
+    auto *decl = dyn_cast<llvm::Function>(fn);
+    if (decl && decl->empty()) {
+      if (!fork_shared::claimHelper(fnName)) {
+        decl->setLinkage(llvm::GlobalValue::ExternalLinkage);
+        decl->setVisibility(llvm::GlobalValue::HiddenVisibility);
+        decl->setCallingConv(specialCallingConv.value_or(DefaultCC));
+        return fn;
+      }
+      claimed = true;
+    }
+  }
+
   if (llvm::Function *def =
           shouldDefineHelper(*this, fn, setIsNoInline, optionalLinkageOverride,
                              specialCallingConv, transformAttrs)) {
@@ -6592,6 +6630,11 @@ llvm::Constant *IRGenModule::getOrCreateHelperFunction(
     if (DebugInfo && !forPrologue)
       DebugInfo->emitArtificialFunction(IGF, def);
     generate(IGF);
+    if (claimed) {
+      // Others reference it: it must survive even if unused here.
+      def->setLinkage(llvm::GlobalValue::WeakODRLinkage);
+      def->setVisibility(llvm::GlobalValue::HiddenVisibility);
+    }
   }
 
   return fn;

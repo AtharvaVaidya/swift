@@ -378,3 +378,20 @@ llvm::Expected<std::string> LoadedExecutablePlugin::waitForNextMessage() {
 
   return message;
 }
+
+void LoadedExecutablePlugin::detachAfterFork() {
+  if (!Process)
+    return;
+#if !defined(_WIN32)
+  close(Process->input);
+  close(Process->output);
+#endif
+  (void)Process.release();
+}
+
+void PluginRegistry::detachAfterFork() {
+  std::lock_guard<std::mutex> lock(mtx);
+  for (auto &entry : LoadedPluginExecutables)
+    if (entry.getValue())
+      entry.getValue()->detachAfterFork();
+}

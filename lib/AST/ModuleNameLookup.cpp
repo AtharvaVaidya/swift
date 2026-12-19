@@ -16,6 +16,7 @@
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
+#include "swift/AST/SourceFile.h"
 #include "swift/Basic/Assertions.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/ExprCXX.h"
@@ -103,6 +104,9 @@ public:
     : Super(ctx, resolutionKind), name(name),
       lookupKind(lookupKind) {}
 
+  DeclName getName() const { return name; }
+  NLKind getLookupKind() const { return lookupKind; }
+
 private:
   /// Returns whether it's okay to stop recursively searching imports, given
   /// that we found something non-overloadable.
@@ -172,6 +176,23 @@ bool swift::declIsVisibleToNameLookup(
                                 includeUsableFromInline);
 }
 
+/// Whether the declarations of \p module are fixed for the rest of the
+/// compilation, i.e. it is not being built from source in this compilation.
+static bool hasFixedContents(const ModuleDecl *module) {
+  for (auto *file : module->getFiles())
+    if (isa<SourceFile>(file))
+      return false;
+  return true;
+}
+
+/// When set (SWIFT_VERIFY_IMPORTED_LOOKUP_CACHE in the environment), every
+/// cache hit is recomputed and compared against the cached result.
+static bool verifyImportedLookupCache() {
+  static const bool verify =
+      ::getenv("SWIFT_VERIFY_IMPORTED_LOOKUP_CACHE") != nullptr;
+  return verify;
+}
+
 template <typename LookupStrategy>
 void ModuleNameLookup<LookupStrategy>::lookupInModule(
     SmallVectorImpl<ValueDecl *> &decls,
@@ -206,6 +227,24 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
   const size_t initialCount = decls.size();
   size_t currentCount = decls.size();
 
+  auto shouldFilterOut = [&](ValueDecl *VD,
+                             const DeclContext *moduleScopeContext,
+                             bool fromScopedImport) {
+    if (resolutionKind == ResolutionKind::TypesOnly && !isa<TypeDecl>(VD))
+      return true;
+    if (resolutionKind == ResolutionKind::MacrosOnly && !isa<MacroDecl>(VD))
+      return true;
+    // Macros are not scoped-importable.
+    if (fromScopedImport && isa<MacroDecl>(VD))
+      return true;
+    if (respectAccessControl &&
+        !declIsVisibleToNameLookup(VD, moduleScopeContext, options))
+      return true;
+    if (!ABIRoleInfo(VD).matchesOptions(options))
+      return true;
+    return false;
+  };
+
   auto updateNewDecls = [&](const DeclContext *moduleScopeContext,
                             bool fromScopedImport) {
     if (decls.size() == currentCount)
@@ -214,19 +253,7 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
     auto newEnd = std::remove_if(
       decls.begin() + currentCount, decls.end(),
       [&](ValueDecl *VD) {
-        if (resolutionKind == ResolutionKind::TypesOnly && !isa<TypeDecl>(VD))
-          return true;
-        if (resolutionKind == ResolutionKind::MacrosOnly && !isa<MacroDecl>(VD))
-          return true;
-        // Macros are not scoped-importable.
-        if (fromScopedImport && isa<MacroDecl>(VD))
-          return true;
-        if (respectAccessControl &&
-            !declIsVisibleToNameLookup(VD, moduleScopeContext, options))
-          return true;
-        if (!ABIRoleInfo(VD).matchesOptions(options))
-          return true;
-        return false;
+        return shouldFilterOut(VD, moduleScopeContext, fromScopedImport);
       });
     decls.erase(newEnd, decls.end());
 
@@ -274,7 +301,69 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
 
   // If needed, search for decls in re-exported modules as well.
   if (!canReturnEarly) {
-    auto &imports = ctx.getImportCache().getImportSet(moduleOrFile);
+    auto &importCache = ctx.getImportCache();
+    auto &imports = importCache.getImportSet(moduleOrFile);
+
+    // Looking up a name in the imports gives the same answer every time: the
+    // import set is fixed after import resolution and the imported modules
+    // are already compiled. Unqualified references to imported names
+    // (`Text`, `Color`, `max`, ...) would otherwise query every module in the
+    // transitive import set on each occurrence, so memoize this part of the
+    // lookup at two levels:
+    //  - the unfiltered per-import results, which only depend on the import
+    //    set, the module doing the lookup, the name and the lookup kind, so
+    //    they are shared by all files with the same imports;
+    //  - the filtered results for a particular module scope context and set
+    //    of options.
+    std::optional<ImportCache::ImportedLookupKey> filteredKey;
+    std::optional<ImportCache::RawImportedLookupKey> rawKey;
+    SmallVector<ValueDecl *, 4> fastResult;
+    bool haveFastResult = false;
+
+    // Filter unfiltered per-import results like updateNewDecls does.
+    auto filterRaw = [&](ArrayRef<ImportCache::RawImportedResult> raw,
+                         SmallVectorImpl<ValueDecl *> &out) {
+      for (auto entry : raw) {
+        auto origin = ImportCache::RawImportedOrigin(entry.getInt());
+        const DeclContext *checkContext =
+            origin == ImportCache::RawImportedOrigin::HeaderModule
+                ? nullptr
+                : moduleScopeContext;
+        bool fromScoped =
+            origin == ImportCache::RawImportedOrigin::ScopedImport;
+        if (!shouldFilterOut(entry.getPointer(), checkContext, fromScoped))
+          out.push_back(entry.getPointer());
+      }
+    };
+
+    if constexpr (std::is_same_v<LookupStrategy, LookupByName>) {
+      if (accessPath.empty()) {
+        auto nameKey = getDerived()->getName().getOpaqueValue();
+        auto kind = unsigned(getDerived()->getLookupKind());
+        uint64_t packed = uint64_t(unsigned(options)) |
+                          (uint64_t(kind) << 32) |
+                          (uint64_t(resolutionKind) << 40);
+        filteredKey = ImportCache::ImportedLookupKey(
+            moduleOrFile, moduleScopeContext, nameKey, packed);
+        rawKey = ImportCache::RawImportedLookupKey(&imports, module, nameKey,
+                                                   kind);
+        if (auto cached = importCache.getCachedImportedLookup(*filteredKey)) {
+          fastResult.append(cached->begin(), cached->end());
+          haveFastResult = true;
+        } else if (auto raw = importCache.getCachedRawImportedLookup(*rawKey)) {
+          filterRaw(*raw, fastResult);
+          importCache.setCachedImportedLookup(ctx, *filteredKey, fastResult);
+          haveFastResult = true;
+        }
+      }
+    }
+
+    if (haveFastResult && !verifyImportedLookupCache()) {
+      decls.append(fastResult.begin(), fastResult.end());
+    } else {
+    const size_t importsStart = decls.size();
+    bool cacheable = filteredKey.has_value();
+    SmallVector<ImportCache::RawImportedResult, 8> rawResults;
 
     OptionSet<ModuleLookupFlags> importedModuleLookupFlags = {};
     if (options & NL_ABIProviding)
@@ -289,8 +378,20 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
                !import.accessPath.isSameAs(accessPath))
         return;
 
+      if (cacheable && !hasFixedContents(import.importedModule))
+        cacheable = false;
       getDerived()->doLocalLookup(import.importedModule, import.accessPath,
                                   importedModuleLookupFlags, decls);
+      if (cacheable) {
+        auto origin =
+            !moduleScopeContext ? ImportCache::RawImportedOrigin::HeaderModule
+            : import.accessPath.empty()
+                ? ImportCache::RawImportedOrigin::Import
+                : ImportCache::RawImportedOrigin::ScopedImport;
+        for (auto *VD : llvm::make_range(decls.begin() + currentCount,
+                                         decls.end()))
+          rawResults.push_back({VD, unsigned(origin)});
+      }
       updateNewDecls(moduleScopeContext,
                      /*fromScopedImport=*/!import.accessPath.empty());
     };
@@ -326,6 +427,25 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
         continue;
 
       visitImport(import, moduleScopeContext);
+    }
+
+    if (cacheable) {
+      ArrayRef<ValueDecl *> found(decls.begin() + importsStart, decls.end());
+      if (haveFastResult) {
+        // Verification mode: the cached answer must match a fresh lookup.
+        if (!std::equal(fastResult.begin(), fastResult.end(), found.begin(),
+                        found.end())) {
+          llvm::errs() << "imported lookup cache mismatch: cached "
+                       << fastResult.size() << " vs fresh " << found.size()
+                       << "\n";
+          abort();
+        }
+      } else {
+        importCache.setCachedImportedLookup(ctx, *filteredKey, found);
+        if (!importCache.getCachedRawImportedLookup(*rawKey))
+          importCache.setCachedRawImportedLookup(ctx, *rawKey, rawResults);
+      }
+    }
     }
   }
 

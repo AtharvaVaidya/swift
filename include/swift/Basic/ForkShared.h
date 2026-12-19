@@ -1,0 +1,38 @@
+//===--- ForkShared.h - State shared by forked frontend workers -*- C++ -*-===//
+#ifndef SWIFT_BASIC_FORKSHARED_H
+#define SWIFT_BASIC_FORKSHARED_H
+
+#include "llvm/ADT/StringRef.h"
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace swift {
+namespace fork_shared {
+
+/// Edit-loop reuse: nothing outside function bodies changed in the primary
+/// file, so the running image's metadata for its types is still right and
+/// IRGen need not emit it again.
+extern bool ReuseLocalTypes;
+
+
+/// When non-null, a table in memory shared by all workers forked from one
+/// frontend. Each module-local helper function (outlined copies, etc.) is
+/// defined by the first worker that needs it; the others only declare it.
+extern std::atomic<uint64_t> *HelperTable;
+extern size_t HelperTableSlots;
+
+/// Allocate the shared table (call before forking).
+void createHelperTable(size_t slots);
+
+/// Returns true if the calling worker should define helper \p name.
+bool claimHelper(llvm::StringRef name);
+
+/// SWIFT_PART_FILES=<list file>: this frontend builds one part of a module's
+/// interface. Only the listed files are type-checked and serialized.
+bool inPart(llvm::StringRef filename);
+
+} // namespace fork_shared
+} // namespace swift
+
+#endif

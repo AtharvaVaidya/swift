@@ -28,6 +28,7 @@
 
 #include "OpenedExistentials.h"
 #include "TypeChecker.h"
+#include "CachedParameterListInfo.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -313,7 +314,8 @@ static bool areConservativelyCompatibleArgumentLabels(
     return true;
 
   auto params = fnType->getParams();
-  ParameterListInfo paramInfo(params, decl, hasAppliedSelf);
+  const auto &paramInfo = getCachedParameterListInfo(
+      cs.getASTContext(), params, decl, hasAppliedSelf);
 
   return matchCallArguments(args, params, paramInfo,
                             unlabeledTrailingClosureArgIndex,
@@ -798,8 +800,8 @@ void SolverDisjunction::pruneDisjunction(ConstraintSystem &cs,
         decl->hasCurriedSelf() &&
         doesMemberRefApplyCurriedSelf(choice.getBaseType(), decl);
 
-    ParameterListInfo paramListInfo(overloadType->getParams(), decl,
-                                    hasAppliedSelf);
+    const auto &paramListInfo = getCachedParameterListInfo(
+        cs.getASTContext(), overloadType->getParams(), decl, hasAppliedSelf);
 
     MatchCallArgumentListener listener;
     return matchCallArguments(argsWithLabels, overloadType->getParams(),

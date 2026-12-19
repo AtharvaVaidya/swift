@@ -1525,7 +1525,8 @@ static bool ParseLangArgs(LangOptions &Opts, ArgList &Args,
   Opts.EnableCrossImportOverlays =
       Args.hasFlag(OPT_enable_cross_import_overlays,
                    OPT_disable_cross_import_overlays,
-                   Opts.EnableCrossImportOverlays);
+                   /*Darwin toolchains default this on*/ llvm::Triple(Args.getLastArgValue(OPT_target, llvm::sys::getDefaultTargetTriple())).isOSDarwin() ||
+                       Opts.EnableCrossImportOverlays);
 
   Opts.EnableCrossImportRemarks = Args.hasArg(OPT_emit_cross_import_remarks);
 
@@ -2215,8 +2216,21 @@ static bool ParseClangImporterArgs(ClangImporterOptions &Opts, ArgList &Args,
       Opts.ExtraArgs.push_back("--sysroot=" + std::string(A->getValue()));
   }
 
+  bool skipNextXcc = false;
   for (const Arg *A : Args.filtered(OPT_Xcc)) {
     StringRef clangArg = A->getValue();
+    // Vendor clang options our clang does not know: drop them (and values).
+    if (skipNextXcc) {
+      skipNextXcc = false;
+      continue;
+    }
+    if (clangArg == "-ivfsstatcache") {
+      skipNextXcc = true;
+      continue;
+    }
+    if (clangArg.starts_with("-clang-vendor-feature=") ||
+        clangArg == "-fno-odr-hash-protocols")
+      continue;
     if (clangArg.consume_front("-working-directory")) {
       if (!clangArg.empty() && clangArg.front() != '=') {
         // Have an old -working-directory<path> argument. Convert it into
@@ -2502,8 +2516,29 @@ static bool ParseSearchPathArgs(SearchPathOptions &Opts, ArgList &Args,
       break;
     }
     case OPT_plugin_path: {
-      Opts.PluginSearchOpts.emplace_back(
-          PluginSearchOption::PluginPath{resolveSearchPath(A->getValue())});
+      // Library plugins built against another toolchain's swift-syntax can't
+      // load in our process (two copies of the host libraries). Run them in
+      // that toolchain's own plugin server instead.
+      std::string dir = resolveSearchPath(A->getValue());
+      std::string server;
+      if (!::getenv("SWIFT_INPROC_PLUGINS")) {
+        SmallString<256> cur(dir);
+        for (int up = 0; up < 6 && !cur.empty(); ++up) {
+          SmallString<256> probe(cur);
+          llvm::sys::path::append(probe, "bin", "swift-plugin-server");
+          if (llvm::sys::path::filename(cur) == "usr" &&
+              llvm::sys::fs::exists(probe)) {
+            server = std::string(probe);
+            break;
+          }
+          llvm::sys::path::remove_filename(cur);
+        }
+      }
+      if (!server.empty())
+        Opts.PluginSearchOpts.emplace_back(
+            PluginSearchOption::ExternalPluginPath{dir, server});
+      else
+        Opts.PluginSearchOpts.emplace_back(PluginSearchOption::PluginPath{dir});
       break;
     }
     case OPT_external_plugin_path: {

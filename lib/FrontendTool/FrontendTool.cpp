@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/FrontendTool/FrontendTool.h"
+#include "llvm/ADT/StringSet.h"
 #include "TBD.h"
 #include "swift/AST/ASTBridging.h"
 #include "swift/AST/ASTDumper.h"
@@ -2101,6 +2102,208 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
                      Instance.getOutputBackend(), Instance.getStatsReporter());
 }
 
+
+#include "swift/Basic/ForkShared.h"
+#include "swift/SIL/SILVTable.h"
+#include "swift/SIL/SILWitnessTable.h"
+#include "llvm/Support/xxhash.h"
+
+/// Edit-loop reuse (SWIFT_REUSE_BASELINE=<file>): emit only the functions that
+/// changed since a baseline compile of this file. The first compile writes the
+/// baseline (one "hash name" line per function) and emits everything. Later
+/// compiles turn every public function whose lowered SIL is unchanged into a
+/// declaration, so the running image keeps its copy, and IRGen/LLVM only see
+/// what changed. Private helpers stay when a kept function or a table uses
+/// them. The names reused are written to "<output>.reused".
+static void applyReuseBaseline(SILModule &M, StringRef outputPath) {
+  const char *baselinePath = ::getenv("SWIFT_REUSE_BASELINE");
+  if (!baselinePath)
+    return;
+  llvm::StringMap<uint64_t> current;
+  for (SILFunction &F : M) {
+    if (!F.isDefinition())
+      continue;
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    F.print(os);
+    current[F.getName()] = llvm::xxh3_64bits(text);
+    if (const char *dump = ::getenv("SWIFT_REUSE_DUMP"))
+      if (F.getName().contains(dump))
+        llvm::errs() << text;
+  }
+  auto existing = llvm::MemoryBuffer::getFile(baselinePath);
+  if (!existing) {
+    std::error_code ec;
+    llvm::raw_fd_ostream out(baselinePath, ec);
+    for (auto &entry : current)
+      out << llvm::format_hex_no_prefix(entry.getValue(), 16) << " "
+          << entry.getKey() << "\n";
+    return;
+  }
+  llvm::StringMap<uint64_t> baseline;
+  StringRef rest = (*existing)->getBuffer();
+  while (!rest.empty()) {
+    auto [line, tail] = rest.split('\n');
+    rest = tail;
+    auto [hash, name] = line.split(' ');
+    uint64_t value = 0;
+    if (!name.empty() && !hash.getAsInteger(16, value))
+      baseline[name] = value;
+  }
+  // The baseline tracks what the running image holds: after this compile,
+  // that is every function emitted now plus the ones left as they were.
+  {
+    llvm::StringMap<uint64_t> live = baseline;
+    for (auto &entry : current)
+      live[entry.getKey()] = entry.getValue();
+    std::error_code ec;
+    llvm::raw_fd_ostream out(baselinePath, ec);
+    for (auto &entry : live)
+      out << llvm::format_hex_no_prefix(entry.getValue(), 16) << " "
+          << entry.getKey() << "\n";
+  }
+  // A changed helper the image can't replace (private, shared) is reached
+  // only through its callers, so they count as changed too, up to the
+  // public functions the image swaps by name.
+  auto isPublic = [](SILFunction &F) {
+    return F.getLinkage() == SILLinkage::Public ||
+           F.getLinkage() == SILLinkage::Package;
+  };
+  llvm::DenseMap<SILFunction *, SmallVector<SILFunction *, 4>> callers;
+  for (SILFunction &F : M) {
+    if (!F.isDefinition())
+      continue;
+    for (auto &BB : F)
+      for (auto &I : BB) {
+        auto note = [&](SILFunction *callee) {
+          if (callee && callee != &F)
+            callers[callee].push_back(&F);
+        };
+        if (auto *ref = dyn_cast<FunctionRefBaseInst>(&I))
+          note(ref->getInitiallyReferencedFunction());
+        else if (auto *kp = dyn_cast<KeyPathInst>(&I))
+          kp->getPattern()->visitReferencedFunctionsAndMethods(
+              note, [](SILDeclRef) {});
+      }
+  }
+  llvm::SmallPtrSet<SILFunction *, 32> dirty;
+  {
+    SmallVector<SILFunction *, 32> stack;
+    for (SILFunction &F : M) {
+      if (!F.isDefinition())
+        continue;
+      auto it = baseline.find(F.getName());
+      if (it == baseline.end() || it->getValue() != current[F.getName()])
+        if (dirty.insert(&F).second)
+          stack.push_back(&F);
+    }
+    while (!stack.empty()) {
+      SILFunction *F = stack.pop_back_val();
+      if (isPublic(*F))
+        continue;
+      for (SILFunction *caller : callers.lookup(F))
+        if (dirty.insert(caller).second)
+          stack.push_back(caller);
+    }
+  }
+  auto droppable = [&](SILFunction &F) {
+    return isPublic(F) && !dirty.count(&F) && baseline.count(F.getName());
+  };
+  llvm::SmallPtrSet<SILFunction *, 32> keep;
+  SmallVector<SILFunction *, 64> work;
+  auto mark = [&](SILFunction *F) {
+    if (F && F->isDefinition() && keep.insert(F).second)
+      work.push_back(F);
+  };
+  auto markIfLocal = [&](SILFunction *F) {
+    if (F && !droppable(*F))
+      mark(F);
+  };
+  auto unchanged = [&](SILFunction &F) { return !dirty.count(&F); };
+  // Roots: everything that changed, plus anything that can't be referenced
+  // from outside and isn't a plain local helper (e.g. hidden linkage).
+  for (SILFunction &F : M) {
+    if (!F.isDefinition())
+      continue;
+    bool local = F.getLinkage() == SILLinkage::Private ||
+                 F.getLinkage() == SILLinkage::Shared;
+    // Functions emitted into this client from other modules define the
+    // descriptors of their opaque result types here; keep them.
+    bool definesForeignOpaque = false;
+    if (auto *decl = dyn_cast_or_null<ValueDecl>(F.getDeclContext()
+                                                     ? F.getDeclContext()->getAsDecl()
+                                                     : nullptr))
+      if (decl->getModuleContext() != M.getSwiftModule())
+        if (auto *fn = dyn_cast<ValueDecl>(decl))
+          definesForeignOpaque = fn->getOpaqueResultTypeDecl() != nullptr;
+    if (!unchanged(F) || (!local && !droppable(F)) || definesForeignOpaque) {
+      if (::getenv("SWIFT_REUSE_WHY"))
+        llvm::errs() << "[root] " << (!unchanged(F) ? "changed" : definesForeignOpaque ? "foreign-opaque" : "linkage")
+                     << " " << unsigned(F.getLinkage()) << " " << F.getName() << "\n";
+      mark(&F);
+    }
+  }
+  for (auto &prop : M.getPropertyList())
+    if (auto component = prop.getComponent())
+      component->visitReferencedFunctionsAndMethods(
+          [&](SILFunction *F) { markIfLocal(F); }, [](SILDeclRef) {});
+  for (SILGlobalVariable &global : M.getSILGlobals())
+    for (auto &I : global)
+      if (auto *ref = dyn_cast<FunctionRefBaseInst>(&I))
+        markIfLocal(ref->getInitiallyReferencedFunction());
+  // Tables are emitted again; whatever they point at that can't be
+  // referenced externally must be defined here.
+  for (auto *vt : M.getVTables())
+    for (auto &entry : vt->getEntries())
+      markIfLocal(entry.getImplementation());
+  for (auto &wt : M.getWitnessTableList())
+    for (auto &entry : wt.getEntries())
+      if (entry.getKind() == SILWitnessTable::Method)
+        markIfLocal(entry.getMethodWitness().Witness);
+  while (!work.empty()) {
+    SILFunction *F = work.pop_back_val();
+    for (auto &BB : *F)
+      for (auto &I : BB)
+        if (auto *ref = dyn_cast<FunctionRefBaseInst>(&I)) {
+          SILFunction *callee = ref->getInitiallyReferencedFunction();
+          if (callee && !droppable(*callee))
+            mark(callee);
+        } else if (auto *kp = dyn_cast<KeyPathInst>(&I)) {
+          kp->getPattern()->visitReferencedFunctionsAndMethods(
+              [&](SILFunction *callee) { markIfLocal(callee); },
+              [](SILDeclRef) {});
+        }
+  }
+  std::error_code ec;
+  llvm::raw_fd_ostream reused((outputPath + ".reused").str(), ec);
+  // Sema skipped unchanged bodies only because no declaration changed: then
+  // every symbol the image has is still declared, emitted here or not.
+  if (fork_shared::ReuseLocalTypes)
+    reused << "#declarations-unchanged\n";
+  unsigned dropped = 0;
+  for (SILFunction &F : M) {
+    if (!F.isDefinition()) {
+      // Bodies skipped by sema are this file's too; the image keeps them.
+      if (auto *DC = F.getDeclContext())
+        if (auto *SF = DC->getParentSourceFile())
+          if (SF->isPrimary())
+            reused << F.getName() << "\n";
+      continue;
+    }
+    if (keep.count(&F))
+      continue;
+    reused << F.getName() << "\n";
+    F.convertToDeclaration();
+    if (F.getLinkage() == SILLinkage::Public ||
+        F.getLinkage() == SILLinkage::Package)
+      F.setLinkage(SILLinkage::PublicExternal);
+    ++dropped;
+  }
+  if (::getenv("SWIFT_REUSE_TRACE"))
+    llvm::errs() << "[reuse] kept " << keep.size() << " functions, reused "
+                 << dropped << "\n";
+}
+
 static bool performCompileStepsPostSILGen(
     CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
     ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
@@ -2258,6 +2461,7 @@ static bool performCompileStepsPostSILGen(
     return !opts.AllowModuleWithCompilerErrors;
 
   runSILLoweringPasses(*SM);
+  applyReuseBaseline(*SM, PSPs.OutputFilename);
 
   // If we are asked to emit lowered SIL, dump it now and return.
   if (Action == FrontendOptions::ActionType::EmitLoweredSIL)
@@ -2492,9 +2696,140 @@ collectSupplementaryOutputPaths(ArrayRef<const char *> Args,
   return paths;
 }
 
+static int emitModuleForFork(CompilerInstance &Instance, StringRef path) {
+  const auto &Invocation = Instance.getInvocation();
+  ModuleDecl *M = Instance.getMainModule();
+  SILOptions SILOpts = Invocation.getSILOptions();
+  SILOpts.StopOptimizationAfterSerialization = true;
+  auto SM = performASTLowering(M, Instance.getSILTypes(), SILOpts);
+  SupplementaryOutputPaths outs;
+  outs.ModuleOutputPath = path.str();
+  llvm::SmallString<256> doc(path);
+  llvm::sys::path::replace_extension(doc, "swiftdoc");
+  outs.ModuleDocOutputPath = std::string(doc.str());
+  SerializationOptions serializationOpts =
+      Invocation.computeSerializationOptions(outs, M);
+  SILModule *SMp = SM.get();
+  SM->setSerializeSILAction([&]() {
+    serialize(M, serializationOpts, Invocation.getSymbolGraphOptions(), SMp);
+  });
+  if (Instance.performSILProcessing(SMp))
+    return 1;
+  SM->serialize();
+  return Instance.getASTContext().hadError() ? 1 : 0;
+}
+
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/// Warm daemon (SWIFT_WARM_SOCKET=<path>): after setup and loading every
+/// imported module, park and serve one compile per connection. Each request is
+/// NUL-separated: the working directory, then the frontend arguments, then an
+/// empty string. The daemon forks; the child re-reads the sources and runs the
+/// job with the request's arguments; its output streams back on the socket,
+/// followed by "\n__SWIFT_WARM_EXIT__ <code>\n". Returns only in a child, with
+/// \p newArgs filled in; the daemon itself exits when the socket is removed.
+static bool readAll(int fd, std::string &out) {
+  char buf[65536];
+  while (true) {
+    ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n <= 0)
+      return false;
+    out.append(buf, n);
+    if (out.size() >= 2 && out.compare(out.size() - 2, 2, std::string("\0\0", 2)) == 0)
+      return true;
+  }
+}
+
+static bool sameJobShape(ArrayRef<const char *> a, ArrayRef<std::string> b) {
+  // Everything but per-edit outputs and input lists must match.
+  static const llvm::StringSet<> perEdit = {"-o", "-primary-file", "-filelist",
+                                           "-primary-filelist"};
+  auto shape = [](auto args, auto str) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < args.size(); ++i) {
+      std::string arg = str(args[i]);
+      if (perEdit.contains(arg)) { ++i; continue; }
+      if (llvm::StringRef(arg).ends_with(".swift")) continue;
+      out.push_back(arg);
+    }
+    return out;
+  };
+  return shape(a, [](const char *x) { return std::string(x); }) ==
+         shape(b, [](const std::string &x) { return x; });
+}
+
+static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
+                         std::vector<std::string> &newArgs,
+                         std::string &newCwd) {
+  int listener = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  strncpy(addr.sun_path, socketPath, sizeof(addr.sun_path) - 1);
+  ::unlink(socketPath);
+  if (listener < 0 || ::bind(listener, (sockaddr *)&addr, sizeof(addr)) ||
+      ::listen(listener, 8))
+    return -1;
+  llvm::errs() << "[warm] ready on " << socketPath << "\n";
+  while (true) {
+    int conn = ::accept(listener, nullptr, nullptr);
+    if (conn < 0)
+      continue;
+    std::string request;
+    if (!readAll(conn, request)) { ::close(conn); continue; }
+    std::vector<std::string> parts;
+    for (size_t pos = 0; pos < request.size();) {
+      size_t end = request.find('\0', pos);
+      parts.push_back(request.substr(pos, end - pos));
+      pos = end + 1;
+    }
+    while (!parts.empty() && parts.back().empty())
+      parts.pop_back();
+    auto reply = [&](int code) {
+      std::string tail = "\n__SWIFT_WARM_EXIT__ " + std::to_string(code) + "\n";
+      (void)::write(conn, tail.data(), tail.size());
+      ::close(conn);
+    };
+    if (parts.size() == 1 && parts[0] == "quit") {
+      reply(0);
+      ::unlink(socketPath);
+      ::_exit(0);
+    }
+    if (parts.size() < 2 ||
+        !sameJobShape(args, llvm::ArrayRef(parts).drop_front())) {
+      reply(222); // not this daemon's job; the client compiles cold
+      continue;
+    }
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      ::close(listener);
+      ::dup2(conn, 1);
+      ::dup2(conn, 2);
+      ::close(conn);
+      newCwd = parts[0];
+      newArgs.assign(parts.begin() + 1, parts.end());
+      return 0;
+    }
+    int status = 0;
+    if (pid > 0)
+      ::waitpid(pid, &status, 0);
+    int code = pid < 0 ? 224 : WIFEXITED(status) ? WEXITSTATUS(status)
+                                                  : 128 + WTERMSIG(status);
+    reply(code);
+    if (code == 223) { // the declarations this daemon checked are stale
+      ::unlink(socketPath);
+      ::_exit(0);
+    }
+  }
+}
+
 int swift::performFrontend(ArrayRef<const char *> Args,
                            const char *Argv0, void *MainAddr,
                            FrontendObserver *observer) {
+  ForkEmitModuleHook = emitModuleForFork;
   INITIALIZE_LLVM();
   llvm::EnablePrettyStackTraceOnSigInfoForThisThread();
 
@@ -2659,6 +2994,51 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     DH.endMessage(ReturnCode);
 
     return finishDiagProcessing(ReturnCode, /*verifierEnabled*/ false);
+  }
+
+  // Warm daemon: park here with every import loaded; children continue below.
+  std::vector<std::string> warmArgStorage;
+  std::vector<const char *> warmArgs;
+  if (const char *warmSocket = ::getenv("SWIFT_WARM_SOCKET")) {
+    // Logging state isn't safe to use in a forked child: a child that emits a
+    // signpost crashes. Logging must be off from process start, so restart.
+    const char *logging = ::getenv("OS_ACTIVITY_MODE");
+    if (!logging || StringRef(logging) != "disable") {
+      ::setenv("OS_ACTIVITY_MODE", "disable", 1);
+      std::vector<const char *> argv{MainExecutablePath.c_str(), "-frontend"};
+      for (const char *arg : Args)
+        argv.push_back(arg);
+      argv.push_back(nullptr);
+      ::execv(MainExecutablePath.c_str(), const_cast<char **>(argv.data()));
+    }
+    ::unsetenv("SWIFT_WARM_SOCKET");
+    Instance->preloadImportsForWarmDaemon();
+    bool warmDecls = Instance->prepareWarmDeclDaemon();
+    std::string warmCwd;
+    if (runWarmDaemon(warmSocket, Args, warmArgStorage, warmCwd) != 0) {
+      Instance->getDiags().diagnose(SourceLoc(), diag::error_open_input_file,
+                                    warmSocket, "cannot listen");
+      return finishDiagProcessing(1, /*verifierEnabled*/ false);
+    }
+    if (!warmCwd.empty())
+      (void)llvm::sys::fs::set_current_path(warmCwd);
+    for (auto &arg : warmArgStorage)
+      warmArgs.push_back(arg.c_str());
+    Args = warmArgs;
+    CompilerInvocation edited;
+    SmallString<128> cwd(warmCwd);
+    if (edited.parseArgs(Args, Instance->getDiags(), nullptr, cwd,
+                         MainExecutablePath))
+      return finishDiagProcessing(1, /*verifierEnabled*/ false);
+    if (warmDecls) {
+      if (int code = Instance->applyWarmDeclEdit(edited))
+        ::_exit(code);
+    } else if (Instance->reloadInputsForWarmFork(edited)) {
+      return finishDiagProcessing(1, /*verifierEnabled*/ false);
+    }
+    Invocation = Instance->getInvocation();
+    if (auto *stats = Instance->getStatsReporter())
+      stats->appendToFilenamesForFork(unsigned(::getpid()));
   }
 
   // The compiler instance has been configured; notify our observer.

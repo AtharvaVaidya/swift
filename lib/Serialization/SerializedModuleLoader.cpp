@@ -1626,6 +1626,31 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
 
   assert(moduleInputBuffer);
 
+  // A "parts index": a text file listing partial .swiftmodule files that
+  // together form this module. Load each as a file unit of one module, which
+  // is what -merge-modules would have produced, without the merge step.
+  static const char PartsMagic[] = "SWIFTMODULEPARTS\n";
+  SmallVector<std::string, 8> partPaths;
+  if (moduleInputBuffer->getBuffer().starts_with(PartsMagic)) {
+    StringRef rest =
+        moduleInputBuffer->getBuffer().drop_front(sizeof(PartsMagic) - 1);
+    SmallString<256> dir(moduleInputBuffer->getBufferIdentifier());
+    llvm::sys::path::remove_filename(dir);
+    while (!rest.empty()) {
+      auto [line, tail] = rest.split('\n');
+      rest = tail;
+      line = line.trim();
+      if (line.empty())
+        continue;
+      SmallString<256> partPath(line);
+      if (llvm::sys::path::is_relative(partPath)) {
+        partPath = dir;
+        llvm::sys::path::append(partPath, line);
+      }
+      partPaths.push_back(std::string(partPath));
+    }
+  }
+
   LoadedFile *file = nullptr;
   auto *M = ModuleDecl::create(moduleID.Item, Ctx,
                                [&](ModuleDecl *M, auto addFile) {
@@ -1634,6 +1659,24 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
       Ctx.addLoadedModule(M);
 
     llvm::sys::path::native(moduleInterfacePath);
+    if (!partPaths.empty()) {
+      for (auto &partPath : partPaths) {
+        auto buf = llvm::MemoryBuffer::getFile(partPath, /*IsText=*/false,
+                                               /*RequiresNullTerminator=*/false);
+        LoadedFile *part = nullptr;
+        if (buf)
+          part = loadAST(*M, moduleID.Loc, "", "", std::move(*buf), nullptr,
+                         nullptr, isFramework);
+        if (!part) {
+          M->setFailedToLoad();
+          file = nullptr;
+          break;
+        }
+        addFile(part);
+        if (!file)
+          file = part;
+      }
+    } else {
     file = loadAST(*M, moduleID.Loc, moduleInterfacePath,
                    moduleInterfaceSourcePath, std::move(moduleInputBuffer),
                    std::move(moduleDocInputBuffer),
@@ -1642,6 +1685,7 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
       addFile(file);
     } else {
       M->setFailedToLoad();
+    }
     }
     M->setHasResolvedImports();
   });

@@ -21,6 +21,7 @@
 #include "swift/AST/Module.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/FoldingSet.h"
+#include "llvm/ADT/PointerIntPair.h"
 
 namespace swift {
 class DeclContext;
@@ -124,6 +125,42 @@ class alignas(ImportedModule) ImportCache {
                  bool> SwiftOnlyCache;
   llvm::DenseMap<const ModuleDecl *, ArrayRef<ModuleDecl *>> WeakCache;
 
+public:
+  /// Key for a by-name lookup into the modules imported by a module scope
+  /// context: (moduleOrFile, moduleScopeContext, name, packed
+  /// lookupKind/resolutionKind/options).
+  using ImportedLookupKey =
+      std::tuple<const DeclContext *, const DeclContext *, void *, uint64_t>;
+
+  /// Key for the unfiltered results of a by-name lookup into an import set:
+  /// (import set, module performing the lookup, name, lookup kind).
+  using RawImportedLookupKey =
+      std::tuple<const ImportSet *, const ModuleDecl *, void *, unsigned>;
+
+  /// How an unfiltered imported result was found, which determines how it
+  /// is filtered for a particular lookup.
+  enum class RawImportedOrigin : unsigned {
+    /// Found in the ClangImporter's bridging header module.
+    HeaderModule,
+    /// Found through an import without an access path.
+    Import,
+    /// Found through a scoped import (`import struct M.S`).
+    ScopedImport,
+  };
+  using RawImportedResult = llvm::PointerIntPair<ValueDecl *, 2, unsigned>;
+
+private:
+  /// Unfiltered results of by-name lookups into import sets whose modules
+  /// are all non-source modules, in visitation order.
+  llvm::DenseMap<RawImportedLookupKey, ArrayRef<RawImportedResult>>
+      RawImportedLookupCache;
+
+  /// Results of the import-visiting part of module name lookup, which
+  /// only depends on the (fixed) import set and on the contents of
+  /// imported, already-compiled modules. Only lookups whose imported modules
+  /// are all non-source modules are recorded.
+  llvm::DenseMap<ImportedLookupKey, ArrayRef<ValueDecl *>> ImportedLookupCache;
+
   ImportPath::Access EmptyAccessPath;
 
   ArrayRef<ImportPath::Access> allocateArray(
@@ -178,7 +215,34 @@ public:
   /// we can add ImportDecls after import resolution.
   void clear() {
     ImportSetForDC.clear();
+    ImportedLookupCache.clear();
+    RawImportedLookupCache.clear();
   }
+
+  /// Returns the cached results of looking up a name in the imports of a
+  /// module scope context, if any.
+  std::optional<ArrayRef<ValueDecl *>>
+  getCachedImportedLookup(const ImportedLookupKey &key) const {
+    auto found = ImportedLookupCache.find(key);
+    if (found == ImportedLookupCache.end())
+      return std::nullopt;
+    return found->second;
+  }
+
+  void setCachedImportedLookup(ASTContext &ctx, const ImportedLookupKey &key,
+                               ArrayRef<ValueDecl *> decls);
+
+  std::optional<ArrayRef<RawImportedResult>>
+  getCachedRawImportedLookup(const RawImportedLookupKey &key) const {
+    auto found = RawImportedLookupCache.find(key);
+    if (found == RawImportedLookupCache.end())
+      return std::nullopt;
+    return found->second;
+  }
+
+  void setCachedRawImportedLookup(ASTContext &ctx,
+                                  const RawImportedLookupKey &key,
+                                  ArrayRef<RawImportedResult> results);
 };
 
 ArrayRef<ImportedModule> getAllImports(const DeclContext *dc);

@@ -99,6 +99,7 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "enum-layout"
+#include "swift/Basic/ForkShared.h"
 #include "llvm/Support/Debug.h"
 
 #include "GenEnum.h"
@@ -7466,6 +7467,13 @@ const TypeInfo *TypeConverter::convertEnumType(TypeBase *key, CanType type,
 }
 
 void IRGenModule::emitEnumDecl(EnumDecl *theEnum) {
+  if (fork_shared::ReuseLocalTypes) {
+    if (auto *SF = theEnum->getParentSourceFile())
+      if (SF->isPrimary()) {
+        emitNestedTypeDecls(theEnum->getMembers());
+        return;
+      }
+  }
   bool isEmbedded = theEnum->getASTContext().LangOpts.hasFeature(Feature::Embedded);
   // In embedded mode, generic types are handled via specialization, not
   // eagerly emitted here.

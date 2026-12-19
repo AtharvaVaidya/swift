@@ -54,6 +54,7 @@ add_swift_host_library(swiftBasic STATIC
   ExponentialGrowthAppendingBinaryByteStream.cpp
   Feature.cpp
   FileSystem.cpp
+  ForkShared.cpp
   FileTypes.cpp
   Fingerprint.cpp
   ParseableOutput.cpp

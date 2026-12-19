@@ -275,7 +275,12 @@ std::string getSwiftFullVersion(Version effectiveVersion) {
   OS << SWIFT_VENDOR " ";
 #endif
 
+#if defined(SWIFT_COMPILER_VERSION) && defined(CLANG_COMPILER_VERSION)
+  OS << "Swift version " SWIFT_VERSION_STRING " (swiftlang-" SWIFT_COMPILER_VERSION
+        " clang-" CLANG_COMPILER_VERSION ")";
+#else
   OS << "Swift version " SWIFT_VERSION_STRING " (swift-6.4.4-RELEASE)";
+#endif
   return OS.str();
 }
 

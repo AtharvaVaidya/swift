@@ -146,6 +146,12 @@ private:
   bool currentProcessExitStatusSet;
   int currentProcessExitStatus;
   long maxChildRSS = 0;
+public:
+  /// In a forked worker: write stats to a distinct file.
+  void appendToFilenamesForFork(unsigned worker) {
+    StatsFilename.append(".w" + std::to_string(worker) + ".json");
+  }
+private:
   SmallString<128> StatsFilename;
   SmallString<128> TraceFilename;
   SmallString<128> ProfileDirname;

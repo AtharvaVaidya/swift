@@ -286,20 +286,52 @@ swift::constraints::isLikelyExactMatch(Type lhs, Type rhs) {
   return std::nullopt;
 }
 
+/// The conversion behavior of a non-generic struct type.
+static ConversionBehavior getStructConversionBehavior(Type type) {
+  if (type->isAnyHashable())
+    return ConversionBehavior::AnyHashable;
+  else if (type->isString())
+    return ConversionBehavior::String;
+  else if (type->isDouble() || type->isCGFloat())
+    return ConversionBehavior::Double;
+  else if (type->getAnyPointerElementType())
+    return ConversionBehavior::Pointer;
+
+  return ConversionBehavior::None;
+}
+
 ConversionBehavior
 swift::constraints::getConversionBehavior(Type type) {
-  if (type->is<StructType>()) {
-    if (type->isAnyHashable())
-      return ConversionBehavior::AnyHashable;
-    else if (type->isString())
-      return ConversionBehavior::String;
-    else if (type->isDouble() || type->isCGFloat())
-      return ConversionBehavior::Double;
-    else if (type->getAnyPointerElementType())
-      return ConversionBehavior::Pointer;
-
-    return ConversionBehavior::None;
+  if (auto *structTy = type->getAs<StructType>()) {
+    // For a non-generic struct the answer only depends on its declaration,
+    // but each check below compares names, and disjunction pruning asks for
+    // every argument and parameter type of every overload choice. Memoize.
+    struct Cache {
+      ASTContext *ctx = nullptr;
+      llvm::DenseMap<const StructDecl *, ConversionBehavior> map;
+    };
+    static thread_local Cache cache;
+    auto &ctx = structTy->getASTContext();
+    if (cache.ctx != &ctx) {
+      cache.map.clear();
+      cache.ctx = &ctx;
+      ASTContext *registered = &ctx;
+      ctx.addCleanup([registered] {
+        if (cache.ctx == registered) {
+          cache.map.clear();
+          cache.ctx = nullptr;
+        }
+      });
+    }
+    auto *decl = structTy->getDecl();
+    auto found = cache.map.find(decl);
+    if (found != cache.map.end())
+      return found->second;
+    auto behavior = getStructConversionBehavior(type);
+    cache.map[decl] = behavior;
+    return behavior;
   }
+
 
   if (auto *structTy = type->getAs<BoundGenericStructType>()) {
     if (auto eltTy = structTy->getArrayElementType()) {

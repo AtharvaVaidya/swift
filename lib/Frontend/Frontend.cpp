@@ -25,8 +25,11 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/AST/PluginLoader.h"
+#include "swift/AST/PluginRegistry.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/ForkShared.h"
+#include "llvm/ADT/StringSet.h"
 #include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/Platform.h"
@@ -62,6 +65,16 @@
 #include "llvm/Support/VirtualOutputBackends.h"
 #include "llvm/TargetParser/Triple.h"
 #include <llvm/ADT/StringExtras.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
+#include <libproc.h>
+#include <chrono>
+#include <unistd.h>
+#include <cstdlib>
+#include "swift/AST/Decl.h"
+#include "swift/Parse/Lexer.h"
+#include "llvm/Support/xxhash.h"
+#include "llvm/Support/Format.h"
 
 using namespace swift;
 
@@ -1643,12 +1656,608 @@ bool CompilerInstance::performParseAndResolveImportsOnly() {
   return Context->hadError();
 }
 
+static std::chrono::steady_clock::time_point forkTraceStart = std::chrono::steady_clock::now();
+static unsigned forkTraceWorker = 0;
+static size_t forkTraceFiles = 0;
+static double forkTraceSecs() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                       forkTraceStart).count();
+}
+int (*swift::ForkEmitModuleHook)(CompilerInstance &, llvm::StringRef) = nullptr;
+
+static unsigned long long forkTraceInstructions() {
+  struct rusage_info_v4 ru;
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru) == 0)
+    return ru.ri_instructions;
+  return 0;
+}
+static void forkTraceAtExit() {
+  struct rusage ru;
+  ::getrusage(RUSAGE_SELF, &ru);
+  double cpu = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6;
+  ::fprintf(stderr, "[fork-trace] worker %u files %zu done at %.2fs (user cpu incl parent %.2fs) instructions %llu\n",
+            forkTraceWorker, forkTraceFiles, forkTraceSecs(), cpu, forkTraceInstructions());
+}
+
+static void precheckDeclSignatures(Decl *D) {
+  if (auto *VD = dyn_cast<ValueDecl>(D))
+    (void)VD->getInterfaceType();
+  if (auto *IDC = dyn_cast<IterableDeclContext>(D))
+    for (auto *member : IDC->getMembers())
+      precheckDeclSignatures(member);
+}
+
+void CompilerInstance::forkPrimaryWorkersIfRequested() {
+  const char *env = ::getenv("SWIFT_FORK_WORKERS");
+  if (!env || isWholeModuleCompilation())
+    return;
+  unsigned workers = (unsigned)::atoi(env);
+  std::vector<SourceFile *> primaries(getPrimarySourceFiles().begin(),
+                                      getPrimarySourceFiles().end());
+  if (workers > primaries.size())
+    workers = primaries.size();
+  if (workers < 2 && !(::getenv("SWIFT_FORK_EMIT_MODULE") && ForkEmitModuleHook))
+    return;
+
+  bool trace = ::getenv("SWIFT_FORK_TRACE");
+  if (trace)
+    ::fprintf(stderr, "[fork-trace] imports resolved at %.2fs\n", forkTraceSecs());
+  if (::getenv("SWIFT_FORK_PRECHECK")) {
+    FrontendStatsTracer tracer(getStatsReporter(), "fork-precheck");
+    forEachSourceFile([&](SourceFile &SF) {
+      for (auto *D : SF.getTopLevelDecls())
+        precheckDeclSignatures(D);
+      return false;
+    });
+  }
+
+  if (trace)
+    ::fprintf(stderr, "[fork-trace] precheck done at %.2fs parent-instructions %llu\n", forkTraceSecs(), forkTraceInstructions());
+  // Longest-first onto the least loaded worker, by source size.
+  auto &SM = getSourceMgr();
+  std::vector<std::pair<size_t, SourceFile *>> sized;
+  for (auto *SF : primaries)
+    sized.push_back({SM.getEntireTextForBuffer(SF->getBufferID()).size(), SF});
+  std::stable_sort(sized.begin(), sized.end(),
+                   [](auto &a, auto &b) { return a.first > b.first; });
+  std::vector<size_t> load(workers, 0);
+  std::vector<std::vector<SourceFile *>> share(workers);
+  for (auto &entry : sized) {
+    unsigned best = 0;
+    for (unsigned w = 1; w < workers; ++w)
+      if (load[w] < load[best])
+        best = w;
+    load[best] += entry.first;
+    share[best].push_back(entry.second);
+  }
+
+  llvm::outs().flush();
+  llvm::errs().flush();
+
+  auto becomeWorker = [&](unsigned w, ArrayRef<SourceFile *> files) {
+    llvm::SmallPtrSet<SourceFile *, 16> mine(files.begin(), files.end());
+    if (trace) {
+      forkTraceWorker = w;
+      forkTraceFiles = files.size();
+      ::atexit(forkTraceAtExit);
+    }
+    PrimaryBufferIDs.clear();
+    for (auto *SF : primaries) {
+      bool keep = mine.count(SF);
+      SF->setIsPrimary(keep);
+      if (keep)
+        PrimaryBufferIDs.insert(SF->getBufferID());
+    }
+    Context->evaluator.clearCachedOutput(
+        PrimarySourceFilesRequest{getMainModule()});
+    if (auto *registry = Context->getPluginLoader().getRegistry())
+      registry->detachAfterFork();
+    if (auto *stats = getStatsReporter())
+      stats->appendToFilenamesForFork(w);
+    if (const char *n = ::getenv("SWIFT_FORK_WORKER_NICE"))
+      ::setpriority(PRIO_PROCESS, 0, ::atoi(n));
+  };
+
+  if (::getenv("SWIFT_FORK_SHARE_HELPERS"))
+    fork_shared::createHelperTable(1u << 22);
+
+  pid_t emitter = -1;
+  const char *emitPath = ::getenv("SWIFT_FORK_EMIT_MODULE");
+  if (emitPath && ForkEmitModuleHook) {
+    emitter = ::fork();
+    if (emitter == 0) {
+      if (auto *registry = Context->getPluginLoader().getRegistry())
+        registry->detachAfterFork();
+      if (auto *stats = getStatsReporter())
+        stats->appendToFilenamesForFork(9999);
+      if (trace) {
+        forkTraceWorker = 9999;
+        forkTraceFiles = primaries.size();
+        ::atexit(forkTraceAtExit);
+      }
+      typeCheckForForkedModuleEmission(primaries);
+      int rc = Context->hadError() ? 1 : ForkEmitModuleHook(*this, emitPath);
+      llvm::outs().flush();
+      llvm::errs().flush();
+      ::exit(rc);
+    }
+  }
+
+
+  int failed = 0;
+  auto reap = [&](pid_t pid) {
+    int status = 0;
+    pid_t got;
+    while ((got = ::waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      failed = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  };
+
+  if (::getenv("SWIFT_FORK_PER_FILE")) {
+    // One child per primary, largest first, at most `workers` at a time.
+    unsigned running = 0, index = 0;
+    for (auto &entry : sized) {
+      if (running == workers) {
+        reap(-1);
+        --running;
+      }
+      pid_t pid = ::fork();
+      if (pid == 0) {
+        SourceFile *one[] = {entry.second};
+        becomeWorker(index, one);
+        return;
+      }
+      if (pid < 0) {
+        ::perror("fork");
+        ::_exit(1);
+      }
+      ++running;
+      ++index;
+    }
+    while (running--)
+      reap(-1);
+    if (emitter > 0)
+      reap(emitter);
+    ::_exit(failed);
+  }
+
+  std::vector<pid_t> children;
+  for (unsigned w = 0; w < workers; ++w) {
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      becomeWorker(w, share[w]);
+      return;
+    }
+    if (pid < 0) {
+      ::perror("fork");
+      ::_exit(1);
+    }
+    children.push_back(pid);
+  }
+  for (pid_t pid : children)
+    reap(pid);
+  if (emitter > 0)
+    reap(emitter);
+  ::_exit(failed);
+}
+
+namespace {
+struct BodySkipOpener : AbstractFunctionDecl {
+  using AbstractFunctionDecl::setBodySkippedStatus;
+  using AbstractFunctionDecl::BodySkippedStatus;
+};
+} // namespace
+static void (AbstractFunctionDecl::*resetSkip)(
+    AbstractFunctionDecl::BodySkippedStatus) =
+    &BodySkipOpener::setBodySkippedStatus;
+
+namespace {
+/// One function body of a primary file, for edit-loop reuse.
+struct ReuseItem {
+  AbstractFunctionDecl *fn;
+  StringRef body;
+  StringRef head;
+};
+} // namespace
+
+/// Every function body written in \p SF (not inside another body), in source
+/// order, and the hash of the file with those bodies taken out.
+static uint64_t collectReuseItems(SourceFile &SF, unsigned bufferID,
+                                  std::vector<ReuseItem> &items) {
+  auto &SM = SF.getASTContext().SourceMgr;
+  StringRef text = SM.getEntireTextForBuffer(bufferID);
+  const char *base = text.data();
+  auto textOf = [&](SourceLoc start, SourceLoc end) -> StringRef {
+    if (start.isInvalid() || end.isInvalid())
+      return {};
+    const char *b = (const char *)start.getOpaquePointerValue();
+    const char *e = (const char *)Lexer::getLocForEndOfToken(SM, end)
+                        .getOpaquePointerValue();
+    if (b < base || e > base + text.size() || e < b)
+      return {};
+    return StringRef(b, e - b);
+  };
+  auto addFunction = [&](AbstractFunctionDecl *AFD, SourceLoc headStart) {
+    SourceRange range = AFD->getBodySourceRange();
+    StringRef body = textOf(range.Start, range.End);
+    if (body.empty())
+      return;
+    items.push_back({AFD, body, textOf(headStart, range.Start)});
+  };
+  std::function<void(Decl *)> walk = [&](Decl *D) {
+    if (D->isImplicit())
+      return;
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D))
+      if (!isa<AccessorDecl>(AFD))
+        addFunction(AFD, AFD->getStartLoc());
+    if (auto *ASD = dyn_cast<AbstractStorageDecl>(D))
+      for (auto *accessor : ASD->getAllAccessors())
+        if (!accessor->isImplicit() ||
+            accessor->getBodySourceRange().isValid())
+          addFunction(accessor, ASD->getStartLoc());
+    if (auto *IDC = dyn_cast<IterableDeclContext>(D))
+      for (auto *member : IDC->getParsedMembers())
+        walk(member);
+  };
+  for (auto *D : SF.getTopLevelDecls())
+    walk(D);
+  llvm::sort(items, [](const ReuseItem &a, const ReuseItem &b) {
+    return a.body.data() < b.body.data();
+  });
+  std::string skeleton;
+  const char *cursor = base;
+  std::vector<ReuseItem> outer;
+  for (auto &item : items) {
+    if (item.body.data() < cursor)
+      continue; // nested inside an earlier body (accessor of a local var)
+    skeleton.append(cursor, item.body.data());
+    skeleton += "{}";
+    cursor = item.body.data() + item.body.size();
+    outer.push_back(item);
+  }
+  skeleton.append(cursor, base + text.size());
+  items = std::move(outer);
+  return llvm::xxh3_64bits(skeleton);
+}
+
+/// Whether a body may define something only this file can see, so it must be
+/// checked even when unchanged: private symbols (unless the module is built
+/// with private imports), opaque result types (unless implicit dynamic
+/// replacement keeps them opaque), local types, observers, actor inits.
+static bool reuseItemDefinesSomething(const ReuseItem &item) {
+  StringRef head = item.head;
+  auto *AFD = item.fn;
+  for (size_t at = head.find("some"); at != StringRef::npos;
+       at = head.find("some", at + 4)) {
+    bool startsWord = at == 0 || !(isalnum(head[at - 1]) || head[at - 1] == '_');
+    bool endsWord = at + 4 >= head.size() ||
+                    !(isalnum(head[at + 4]) || head[at + 4] == '_');
+    if (startsWord && endsWord &&
+        !AFD->getModuleContext()->isImplicitDynamicEnabled())
+      return true;
+  }
+  if (auto *accessor = dyn_cast<AccessorDecl>(AFD))
+    if (accessor->getAccessorKind() == AccessorKind::DidSet ||
+        accessor->getAccessorKind() == AccessorKind::WillSet)
+      return true;
+  if (auto *ctor = dyn_cast<ConstructorDecl>(AFD))
+    if (auto *nominal = ctor->getParent()->getSelfNominalTypeDecl())
+      if (nominal->isAnyActor())
+        return true;
+  if (AFD->hasNestedTypeDeclarations())
+    return true;
+  const ValueDecl *owner = AFD;
+  if (auto *accessor = dyn_cast<AccessorDecl>(AFD))
+    owner = accessor->getStorage();
+  return owner->getEffectiveAccess() < AccessLevel::Internal;
+}
+
+static void writeReuseHashes(StringRef path, uint64_t skeleton,
+                             ArrayRef<uint64_t> hashes) {
+  std::error_code ec;
+  llvm::raw_fd_ostream out(path, ec);
+  out << llvm::format_hex_no_prefix(skeleton, 16) << "\n";
+  for (uint64_t h : hashes)
+    out << llvm::format_hex_no_prefix(h, 16) << "\n";
+}
+
+/// Reads what writeReuseHashes wrote; false if there is nothing to read.
+static bool readReuseHashes(StringRef path, uint64_t &skeleton,
+                            std::vector<uint64_t> &hashes) {
+  auto buffer = llvm::MemoryBuffer::getFile(path);
+  if (!buffer)
+    return false;
+  SmallVector<StringRef, 64> lines;
+  (*buffer)->getBuffer().split(lines, '\n', -1, false);
+  for (size_t i = 0; i < lines.size(); ++i) {
+    uint64_t value = 0;
+    if (lines[i].getAsInteger(16, value))
+      return false;
+    if (i == 0)
+      skeleton = value;
+    else
+      hashes.push_back(value);
+  }
+  return !lines.empty();
+}
+
+/// The warm daemon's view of its primary file (SWIFT_REUSE_BASELINE with
+/// SWIFT_WARM_SOCKET). The parent parses the file from a copy with room after
+/// every body and checks every declaration with the bodies skipped. A child
+/// writes each changed body into its room in place, so no other location
+/// moves, and re-parses and checks only those bodies.
+static struct {
+  bool active = false;
+  SourceFile *SF = nullptr;
+  char *text = nullptr; // the parent's writable copy of the primary file
+  uint64_t skeleton = 0;
+  std::vector<AbstractFunctionDecl *> fns;
+  std::vector<uint64_t> hashes;
+  std::vector<bool> checked;
+  std::vector<size_t> offsets, capacities;
+} WarmDecls;
+
+/// Parses \p bufferID on its own, outside the main module.
+static uint64_t scratchParse(ASTContext &ctx, unsigned bufferID,
+                             std::vector<ReuseItem> &items) {
+  auto *scratch = ModuleDecl::create(
+      ctx.getIdentifier("__warm_scratch"), ctx,
+      [&](ModuleDecl *M, auto addFile) {
+        addFile(new (ctx) SourceFile(*M, SourceFileKind::Library, bufferID));
+      });
+  for (auto *unit : scratch->getFiles())
+    if (auto *SF = dyn_cast<SourceFile>(unit))
+      return collectReuseItems(*SF, bufferID, items);
+  return 0;
+}
+
+/// Edit-loop reuse (SWIFT_REUSE_BASELINE), cold process: when nothing outside
+/// function bodies changed in a primary file since the last compile, bodies
+/// whose text is unchanged are not type-checked or emitted; the running image
+/// keeps them. State lives in "<baseline>.sema": the skeleton hash, then one
+/// body hash per function in source order.
+static void skipUnchangedBodiesForReuse(SourceFile &SF) {
+  const char *baselinePath = ::getenv("SWIFT_REUSE_BASELINE");
+  if (!baselinePath || ::getenv("SWIFT_REUSE_NO_SEMA") || WarmDecls.active)
+    return;
+  std::vector<ReuseItem> items;
+  uint64_t skeletonHash = collectReuseItems(SF, SF.getBufferID(), items);
+  std::vector<uint64_t> bodyHashes;
+  for (auto &item : items)
+    bodyHashes.push_back(llvm::xxh3_64bits(item.body));
+  std::string statePath = (Twine(baselinePath) + ".sema").str();
+  uint64_t oldSkeleton = 0;
+  std::vector<uint64_t> oldHashes;
+  bool had = readReuseHashes(statePath, oldSkeleton, oldHashes);
+  writeReuseHashes(statePath, skeletonHash, bodyHashes);
+  if (!had || oldSkeleton != skeletonHash ||
+      oldHashes.size() != bodyHashes.size())
+    return;
+  fork_shared::ReuseLocalTypes = !::getenv("SWIFT_REUSE_EMIT_TYPES");
+  unsigned skipped = 0, checked = 0;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (bodyHashes[i] != oldHashes[i] || reuseItemDefinesSomething(items[i])) {
+      ++checked;
+      continue;
+    }
+    (items[i].fn->*resetSkip)(AbstractFunctionDecl::BodySkippedStatus::Skipped);
+    ++skipped;
+  }
+  if (::getenv("SWIFT_REUSE_TRACE"))
+    llvm::errs() << "[reuse] sema: skipped " << skipped << " bodies, checking "
+                 << checked << "\n";
+}
+
+bool CompilerInstance::prepareWarmDeclDaemon() {
+  bool trace = ::getenv("SWIFT_REUSE_TRACE");
+  if (!::getenv("SWIFT_REUSE_BASELINE") || PrimaryBufferIDs.size() != 1 ||
+      ::getenv("SWIFT_WARM_NO_DECLS") || MainModule) {
+    if (trace)
+      llvm::errs() << "[warm] declaration cache off\n";
+    return false;
+  }
+  unsigned inputID = *PrimaryBufferIDs.begin();
+  unsigned original = inputID;
+  StringRef identifier = SourceMgr.getIdentifierForBuffer(original);
+  // SWIFT_WARM_SOURCE: the text the running image was built from, which the
+  // file on disk may already have moved past.
+  if (const char *snapshot = ::getenv("SWIFT_WARM_SOURCE")) {
+    auto buffer = llvm::MemoryBuffer::getFile(snapshot);
+    if (!buffer) {
+      llvm::errs() << "[warm] cannot read " << snapshot << "\n";
+      return false;
+    }
+    original = SourceMgr.addNewSourceBuffer(std::move(*buffer));
+  }
+  std::vector<ReuseItem> items;
+  WarmDecls.skeleton = scratchParse(*Context, original, items);
+  // A copy of the file with room after every body.
+  StringRef text = SourceMgr.getEntireTextForBuffer(original);
+  std::string padded;
+  std::vector<size_t> offsets, capacities;
+  const char *cursor = text.data();
+  for (auto &item : items) {
+    padded.append(cursor, item.body.data());
+    offsets.push_back(padded.size());
+    size_t room = std::max<size_t>(1024, item.body.size());
+    capacities.push_back(item.body.size() + room);
+    padded.append(item.body.begin(), item.body.end());
+    padded.append(room, ' ');
+    cursor = item.body.data() + item.body.size();
+  }
+  padded.append(cursor, text.data() + text.size());
+  auto copy = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(
+      padded.size(), identifier);
+  memcpy(copy->getBufferStart(), padded.data(), padded.size());
+  WarmDecls.text = copy->getBufferStart();
+  unsigned bufferID = SourceMgr.addNewSourceBuffer(std::move(copy));
+  PrimaryBufferIDs.clear();
+  PrimaryBufferIDs.insert(bufferID);
+  for (auto &id : InputSourceCodeBufferIDs)
+    if (id == inputID)
+      id = bufferID;
+
+  performParseAndResolveImportsOnly();
+  SourceFile *primary = nullptr;
+  for (auto *unit : getMainModule()->getFiles())
+    if (auto *SF = dyn_cast<SourceFile>(unit))
+      if (SF->getBufferID() == bufferID)
+        primary = SF;
+  std::vector<ReuseItem> parsed;
+  if (primary)
+    (void)collectReuseItems(*primary, bufferID, parsed);
+  bool same = primary && parsed.size() == items.size();
+  for (size_t i = 0; same && i < parsed.size(); ++i)
+    same = parsed[i].body.data() == WarmDecls.text + offsets[i] &&
+           parsed[i].body.size() == items[i].body.size();
+  if (!same) {
+    llvm::errs() << "[warm] could not map the primary file's bodies\n";
+    ::_exit(1);
+  }
+  for (size_t i = 0; i < parsed.size(); ++i) {
+    bool check = reuseItemDefinesSomething(parsed[i]);
+    WarmDecls.fns.push_back(parsed[i].fn);
+    WarmDecls.hashes.push_back(llvm::xxh3_64bits(parsed[i].body));
+    WarmDecls.checked.push_back(check);
+    if (!check)
+      (parsed[i].fn->*resetSkip)(
+          AbstractFunctionDecl::BodySkippedStatus::Skipped);
+  }
+  WarmDecls.offsets = std::move(offsets);
+  WarmDecls.capacities = std::move(capacities);
+  performTypeChecking(*primary);
+  WarmDecls.SF = primary;
+  WarmDecls.active = true;
+  if (trace)
+    llvm::errs() << "[warm] checked the declarations of "
+                 << primary->getFilename() << "; " << parsed.size()
+                 << " bodies left for requests\n";
+  return true;
+}
+
+int CompilerInstance::applyWarmDeclEdit(
+    const CompilerInvocation &newInvocation) {
+  Invocation.getFrontendOptions() = newInvocation.getFrontendOptions();
+  Invocation.getIRGenOptions() = newInvocation.getIRGenOptions();
+  Invocation.getSILOptions() = newInvocation.getSILOptions();
+  SourceFile &SF = *WarmDecls.SF;
+  bool trace = ::getenv("SWIFT_REUSE_TRACE");
+  auto file = llvm::MemoryBuffer::getFile(SF.getFilename());
+  if (!file)
+    return 1;
+  unsigned bufferID = SourceMgr.addNewSourceBuffer(std::move(*file));
+  std::vector<ReuseItem> items;
+  uint64_t skeleton = scratchParse(*Context, bufferID, items);
+  if (skeleton != WarmDecls.skeleton || items.size() != WarmDecls.fns.size()) {
+    if (trace)
+      llvm::errs() << "[warm] declarations changed; restart the daemon\n";
+    return 223;
+  }
+  std::string livePath =
+      (Twine(::getenv("SWIFT_REUSE_BASELINE")) + ".warm").str();
+  uint64_t liveSkeleton = 0;
+  std::vector<uint64_t> live;
+  if (!readReuseHashes(livePath, liveSkeleton, live) ||
+      liveSkeleton != skeleton || live.size() != items.size())
+    live = WarmDecls.hashes;
+  std::vector<uint64_t> now;
+  std::vector<bool> reparse, emit;
+  for (size_t i = 0; i < items.size(); ++i) {
+    uint64_t h = llvm::xxh3_64bits(items[i].body);
+    now.push_back(h);
+    emit.push_back(h != live[i]);
+    bool stale = h != WarmDecls.hashes[i];
+    reparse.push_back((emit[i] || WarmDecls.checked[i]) && stale);
+    if (reparse[i] && items[i].body.size() > WarmDecls.capacities[i]) {
+      if (trace)
+        llvm::errs() << "[warm] a body outgrew its room; restart the daemon\n";
+      return 223;
+    }
+  }
+  unsigned reparsed = 0, emitted = 0;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (!reparse[i])
+      continue;
+    char *at = WarmDecls.text + WarmDecls.offsets[i];
+    StringRef body = items[i].body;
+    memcpy(at, body.data(), body.size());
+    memset(at + body.size(), ' ', WarmDecls.capacities[i] - body.size());
+    WarmDecls.fns[i]->setBodyToBeReparsed(
+        SourceRange(SourceLoc::getFromPointer(at),
+                    SourceLoc::getFromPointer(at + body.size() - 1)));
+    ++reparsed;
+  }
+  if (reparsed)
+    SF.clearScope(); // rebuilt from the new bodies on the next lookup
+  for (size_t i = 0; i < items.size(); ++i) {
+    AbstractFunctionDecl *fn = WarmDecls.fns[i];
+    if (emit[i]) {
+      (fn->*resetSkip)(AbstractFunctionDecl::BodySkippedStatus::NotSkipped);
+      ++emitted;
+    }
+    if ((emit[i] && !WarmDecls.checked[i]) || reparse[i]) {
+      auto *checked = fn->getTypecheckedBody();
+      if (::getenv("SWIFT_WARM_DUMP") && emit[i] && checked) {
+        llvm::errs() << "[warm] body " << i << " at "
+                     << (const void *)(WarmDecls.text + WarmDecls.offsets[i])
+                     << " parsed from "
+                     << checked->getStartLoc().getOpaquePointerValue() << "\n";
+        checked->dump(llvm::errs());
+      }
+    }
+  }
+  writeReuseHashes(livePath, skeleton, now);
+  fork_shared::ReuseLocalTypes = !::getenv("SWIFT_REUSE_EMIT_TYPES");
+  if (trace)
+    llvm::errs() << "[warm] " << emitted << " of " << items.size()
+                 << " bodies changed, " << reparsed << " re-parsed\n";
+  return 0;
+}
+
+void CompilerInstance::typeCheckForForkedModuleEmission(
+    llvm::ArrayRef<SourceFile *> primaries) {
+  PrimaryBufferIDs.clear();
+  for (auto *SF : primaries)
+    SF->setIsPrimary(false);
+  Context->evaluator.clearCachedOutput(
+      PrimarySourceFilesRequest{getMainModule()});
+  const_cast<TypeCheckerOptions &>(Context->TypeCheckerOpts).SkipFunctionBodies =
+      FunctionBodySkipping::NonInlinableWithoutTypes;
+  // The parent may already have decided "don't skip" for some bodies while
+  // skipping was off; forget those decisions.
+  std::function<void(Decl *)> forget = [&](Decl *D) {
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D))
+      (AFD->*resetSkip)(AbstractFunctionDecl::BodySkippedStatus::Unknown);
+    if (auto *ASD = dyn_cast<AbstractStorageDecl>(D))
+      for (auto *accessor : ASD->getAllAccessors())
+        (accessor->*resetSkip)(
+            AbstractFunctionDecl::BodySkippedStatus::Unknown);
+    if (auto *IDC = dyn_cast<IterableDeclContext>(D))
+      for (auto *member : IDC->getMembers())
+        forget(member);
+    D->visitAuxiliaryDecls([&](Decl *aux) { forget(aux); });
+  };
+  forEachSourceFile([&](SourceFile &SF) {
+    for (auto *D : SF.getTopLevelDecls())
+      forget(D);
+    return false;
+  });
+  forEachSourceFile([&](SourceFile &SF) {
+    performTypeChecking(SF);
+    return false;
+  });
+  finishTypeChecking();
+}
+
 void CompilerInstance::performSema() {
   performParseAndResolveImportsOnly();
+  forkPrimaryWorkersIfRequested();
 
   FrontendStatsTracer tracer(getStatsReporter(), "perform-sema");
 
   forEachFileToTypeCheck([&](SourceFile &SF) {
+    if (SF.isPrimary())
+      skipUnchangedBodiesForReuse(SF);
     performTypeChecking(SF);
     return false;
   });
@@ -1723,6 +2332,8 @@ bool CompilerInstance::forEachFileToTypeCheck(
       if (!SF) {
         continue;
       }
+      if (!fork_shared::inPart(SF->getFilename()))
+        continue;
       if (fn(*SF))
         return true;
     }
@@ -1980,4 +2591,57 @@ const PrimarySpecificPaths &
 CompilerInstance::getPrimarySpecificPathsForSourceFile(
     const SourceFile &SF) const {
   return Invocation.getPrimarySpecificPathsForSourceFile(SF);
+}
+
+bool CompilerInstance::reloadInputsForWarmFork(
+    const CompilerInvocation &newInvocation) {
+  if (MainModule)
+    return true;
+  Invocation.getFrontendOptions() = newInvocation.getFrontendOptions();
+  Invocation.getIRGenOptions() = newInvocation.getIRGenOptions();
+  Invocation.getSILOptions() = newInvocation.getSILOptions();
+  InputSourceCodeBufferIDs.clear();
+  PrimaryBufferIDs.clear();
+  PartialModules.clear();
+  SourceMgr.forgetBufferIdentifiers();
+  return setUpInputs();
+}
+
+void CompilerInstance::preloadImportsForWarmDaemon() {
+  llvm::StringSet<> names;
+  auto addName = [&](StringRef line) {
+    line = line.ltrim();
+    // Drop attributes such as @testable, @_exported, @preconcurrency.
+    while (line.starts_with("@")) {
+      size_t end = line.find_first_of(" \t");
+      if (end == StringRef::npos)
+        return;
+      line = line.drop_front(end).ltrim();
+    }
+    for (StringRef access : {"public ", "package ", "internal ", "fileprivate ", "private "})
+      if (line.starts_with(access))
+        line = line.drop_front(access.size()).ltrim();
+    if (!line.consume_front("import "))
+      return;
+    line = line.ltrim();
+    for (StringRef kind : {"class ", "struct ", "enum ", "protocol ", "typealias ", "func ", "var ", "let ", "actor "})
+      if (line.starts_with(kind))
+        line = line.drop_front(kind.size()).ltrim();
+    StringRef name = line.take_while([](char c) {
+      return isalnum((unsigned char)c) || c == '_';
+    });
+    if (!name.empty() && name != getInvocation().getModuleName())
+      names.insert(name);
+  };
+  for (unsigned id : InputSourceCodeBufferIDs) {
+    StringRef text = SourceMgr.getEntireTextForBuffer(id);
+    while (!text.empty()) {
+      auto [line, rest] = text.split('\n');
+      text = rest;
+      if (line.contains("import "))
+        addName(line);
+    }
+  }
+  for (auto &entry : names)
+    (void)Context->getModuleByName(entry.getKey());
 }

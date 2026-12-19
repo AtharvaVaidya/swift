@@ -20,6 +20,7 @@
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckEffects.h"
 #include "TypeChecker.h"
+#include "CachedParameterListInfo.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
@@ -1414,7 +1415,8 @@ static ConstraintSystem::TypeMatchResult matchCallArguments(
     appliedSelf = hasAppliedSelf(cs, overload->choice);
   }
 
-  ParameterListInfo paramInfo(params, callee, appliedSelf);
+  const auto &paramInfo =
+      getCachedParameterListInfo(cs.getASTContext(), params, callee, appliedSelf);
 
   // Make sure that argument list is available.
   assert(argList);
@@ -5375,8 +5377,9 @@ bool ConstraintSystem::repairFailures(
         return false;
 
       const auto &choice = overload->choice;
-      ParameterListInfo info(fnType->getParams(), choice.getDecl(),
-                             hasAppliedSelf(*this, choice));
+      const auto &info = getCachedParameterListInfo(
+          getASTContext(), fnType->getParams(), choice.getDecl(),
+          hasAppliedSelf(*this, choice));
 
       if (llvm::any_of(indices(fnType->getParams()),
                        [&info](const unsigned idx) {

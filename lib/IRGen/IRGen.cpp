@@ -66,6 +66,12 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/ValueSymbolTable.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Analysis/CGSCCPassManager.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
+#include "llvm/Transforms/Coroutines/CoroConditionalWrapper.h"
+#include "llvm/Transforms/Coroutines/CoroCleanup.h"
+#include "llvm/Transforms/Coroutines/CoroSplit.h"
+#include "llvm/Transforms/Coroutines/CoroEarly.h"
 #include "llvm/IRPrinter/IRPrintingPasses.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -541,7 +547,24 @@ void swift::performLLVMOptimizations(
     } else if (isThinLTO) {
       phase = llvm::ThinOrFullLTOPhase::ThinLTOPreLink;
     }
-    MPM = PB.buildO0DefaultPipeline(level, phase);
+    static bool fastO0 = ::getenv("SWIFT_FAST_O0");
+    if (fastO0 && phase == llvm::ThinOrFullLTOPhase::None) {
+      // Only what -Onone code needs: always-inline, coroutine lowering and
+      // the Swift-specific last-step passes. No instrumentation/remarks.
+      MPM.addPass(AlwaysInlinerPass(/*InsertLifetimeIntrinsics=*/false));
+      ModulePassManager CoroPM;
+      CoroPM.addPass(CoroEarlyPass());
+      CGSCCPassManager CGPM;
+      CGPM.addPass(CoroSplitPass());
+      CoroPM.addPass(createModuleToPostOrderCGSCCPassAdaptor(std::move(CGPM)));
+      CoroPM.addPass(CoroCleanupPass());
+      CoroPM.addPass(GlobalDCEPass());
+      MPM.addPass(CoroConditionalWrapper(std::move(CoroPM)));
+      if (RunSwiftSpecificLLVMOptzns && Opts.EmitAsyncFramePushPopMetadata)
+        MPM.addPass(AsyncEntryReturnMetadataPass());
+    } else {
+      MPM = PB.buildO0DefaultPipeline(level, phase);
+    }
   } else if (isThinLTO) {
     MPM = PB.buildThinLTOPreLinkDefaultPipeline(level);
   } else if (isFullLTO) {
@@ -1582,6 +1605,10 @@ GeneratedModule IRGenRequest::evaluate(Evaluator &evaluator,
       irgen.emitObjCActorsNeedingSuperclassSwizzle();
       irgen.emitDynamicReplacements();
     }
+    // Edit-loop reuse: with most bodies dropped, the records above can be the
+    // first users of some lazy descriptors. Emit those too.
+    if (::getenv("SWIFT_REUSE_BASELINE"))
+      irgen.emitLazyDefinitions();
 
     // Emit coverage mapping info. This needs to happen after we've emitted
     // any lazy definitions, as we need to know whether or not we emitted a

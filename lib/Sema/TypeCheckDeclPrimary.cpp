@@ -4396,5 +4396,16 @@ ExpandMacroExpansionDeclRequest::evaluate(Evaluator &evaluator,
       !roles.contains(MacroRole::CodeItem))
     return std::nullopt;
 
+  // #Preview only produces private registry types. When bodies are skipped
+  // (module emission), nothing can reference them: don't expand at all.
+  {
+    auto &ctx = MED->getASTContext();
+    static bool keepPreviews = ::getenv("SWIFT_KEEP_PREVIEWS_IN_MODULE_EMIT");
+    if (!keepPreviews &&
+        ctx.TypeCheckerOpts.SkipFunctionBodies != FunctionBodySkipping::None &&
+        MED->getMacroName().getBaseIdentifier().is("Preview"))
+      return std::nullopt;
+  }
+
   return expandFreestandingMacro(MED);
 }

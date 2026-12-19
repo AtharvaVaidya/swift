@@ -1404,10 +1404,14 @@ class swift::MemberLookupTable : public ASTAllocated<swift::MemberLookupTable> {
   /// List of containers that have lazily-loaded members
   llvm::SmallVector<ExtensionDecl *, 2> ExtensionsWithLazyMembers;
 
-  /// The set of names of lazily-loaded members that the lookup table has a
-  /// complete accounting of with respect to all known extensions of its
-  /// parent nominal type.
-  llvm::DenseSet<DeclBaseName> LazilyCompleteNames;
+  /// The names of lazily-loaded members that the lookup table has a complete
+  /// accounting of, mapped to the number of entries of
+  /// ExtensionsWithLazyMembers that had been searched for that name. A name
+  /// is complete with respect to all known extensions of the parent nominal
+  /// type when that count equals the current number of lazy extensions; when
+  /// a lazy extension is added later, only the extensions past the recorded
+  /// count need to be searched to complete the name again.
+  llvm::DenseMap<DeclBaseName, unsigned> LazilyCompleteNames;
 
   struct {
     /// Whether we have computed the `containersWithMacroExpansions`.
@@ -1447,12 +1451,26 @@ public:
   /// Returns \c true if the lookup table has a complete accounting of the
   /// given name.
   bool isLazilyComplete(DeclBaseName name) const {
-    return LazilyCompleteNames.contains(name);
+    auto found = LazilyCompleteNames.find(name);
+    return found != LazilyCompleteNames.end() &&
+           found->second == ExtensionsWithLazyMembers.size();
+  }
+
+  /// If the given name was complete before some extensions with lazy members
+  /// were added, returns the number of such extensions that were already
+  /// searched for it; the name is complete with respect to the nominal type
+  /// itself and to those first extensions.
+  std::optional<unsigned> getLazilyCompleteExtensionCount(
+      DeclBaseName name) const {
+    auto found = LazilyCompleteNames.find(name);
+    if (found == LazilyCompleteNames.end())
+      return std::nullopt;
+    return found->second;
   }
 
   /// Mark a given lazily-loaded name as being complete.
   void markLazilyComplete(DeclBaseName name) {
-    LazilyCompleteNames.insert(name);
+    LazilyCompleteNames[name] = ExtensionsWithLazyMembers.size();
   }
 
   /// Clears the cache of lazily-complete names.  This _must_ be called when
@@ -1650,7 +1668,9 @@ void MemberLookupTable::addExtension(ExtensionDecl *ext) {
   // so far.
   if (ext->hasLazyMembers() && !shouldLoadMembersImmediately(ext)) {
     addMembers(ext->getCurrentMembersWithoutLoading());
-    clearLazilyCompleteCache();
+    // Names that were complete stay complete with respect to the nominal and
+    // the extensions searched so far (see LazilyCompleteNames); only this new
+    // extension still has to be searched for them.
     clearLazilyCompleteForMacroExpansionCache();
     addExtensionWithLazyMembers(ext);
   } else {
@@ -1776,11 +1796,13 @@ static void
 populateLookupTableEntryFromExtensions(ASTContext &ctx,
                                        MemberLookupTable &table,
                                        DeclBaseName name,
-                                       NominalTypeDecl *nominal) {
+                                       NominalTypeDecl *nominal,
+                                       unsigned firstExtension = 0) {
   assert(!table.isLazilyComplete(name) &&
          "Should not be searching extensions for complete name!");
 
-  for (auto e : table.getExtensionsWithLazyMembers()) {
+  for (auto e :
+       table.getExtensionsWithLazyMembers().drop_front(firstExtension)) {
     // If there's no lazy members to look at, all the members of this extension
     // are present in the lookup table.
     if (!e->hasLazyMembers()) {
@@ -2284,9 +2306,17 @@ DirectLookupRequest::evaluate(Evaluator &evaluator,
       // The lookup table believes it doesn't have a complete accounting of this
       // name - either because we're never seen it before, or another extension
       // was registered since the last time we searched. Ask the loaders to give
-      // us a hand.
-      populateLookupTableEntryFromLazyIDCLoader(ctx, Table, baseName, decl);
-      populateLookupTableEntryFromExtensions(ctx, Table, baseName, decl);
+      // us a hand. In the latter case only the extensions registered since
+      // then can contribute anything new: the nominal and the earlier
+      // extensions were already searched for this name, and members found
+      // again would be skipped as already in the table.
+      if (auto searched = Table.getLazilyCompleteExtensionCount(baseName)) {
+        populateLookupTableEntryFromExtensions(ctx, Table, baseName, decl,
+                                               *searched);
+      } else {
+        populateLookupTableEntryFromLazyIDCLoader(ctx, Table, baseName, decl);
+        populateLookupTableEntryFromExtensions(ctx, Table, baseName, decl);
+      }
     }
 
     Table.markLazilyComplete(baseName);

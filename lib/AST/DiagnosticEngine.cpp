@@ -600,8 +600,56 @@ bool DiagnosticEngine::finishProcessing() {
   return hadError;
 }
 
+#if SWIFT_BUILD_SWIFT_SYNTAX
+/// Whether the text of \p sf could contain a syntactic warning group control,
+/// i.e. a `@diagnose(...)` attribute (or its older `@warn` spelling), either
+/// on a declaration or in a `using` declaration. The swift-syntax region
+/// builder only recognizes attributes whose name token text is exactly
+/// `diagnose` or `warn`, so a file whose text contains neither substring has
+/// no syntactic controls, and its region tree consists solely of the global
+/// (command-line) controls. This is a conservative textual check: it never
+/// reports `false` for a file that has controls.
+static bool mayContainSyntacticWarningControls(const SourceFile *sf) {
+  // Queries cluster by file, so a one-entry cache is enough to make this
+  // check effectively free. Keyed on the buffer's identity as well so a
+  // reused SourceFile address can't observe a stale answer.
+  struct Entry {
+    const SourceFile *sf = nullptr;
+    const char *start = nullptr;
+    size_t size = 0;
+    bool result = true;
+  };
+  static thread_local Entry cache;
+
+  StringRef text = sf->getBuffer();
+  if (cache.sf == sf && cache.start == text.data() &&
+      cache.size == text.size())
+    return cache.result;
+
+  bool result = text.contains("diagnose") || text.contains("warn");
+  cache = {sf, text.data(), text.size(), result};
+  return result;
+}
+#endif
+
 bool DiagnosticEngine::isDiagnosticGroupEnabled(SourceFile *sf, DiagGroupID groupID) const {
 #if SWIFT_BUILD_SWIFT_SYNTAX
+  // Fast path: without any syntactic controls in the file, the answer of the
+  // swift-syntax region tree (below) reduces to whether a command-line rule
+  // enables this group, so don't parse the file with swift-syntax and build
+  // its region tree just to answer that. This matters because callers such as
+  // the Embedded Swift restriction checks ask this for every declaration.
+  if (sf && sf->Kind != SourceFileKind::Interface &&
+      sf->Kind != SourceFileKind::SIL &&
+      !sf->getParsingOptions().contains(SourceFile::ParsingFlags::RoundTrip) &&
+      !mayContainSyntacticWarningControls(sf)) {
+    // Mirrors WarningControlRegionTree.enabledGroups built from only the
+    // global rules: a group is enabled iff it has a rule that isn't 'ignored'.
+    const auto &rules = state.getWarningGroupBehaviorControlMap();
+    auto found = rules.find(groupID);
+    return found != rules.end() &&
+           found->second.getBehavior() != WarningGroupBehavior::Ignored;
+  }
   if (sf && sf->Kind != SourceFileKind::Interface &&
       sf->getExportedSourceFile()) {
     auto ruleRefArray = getWarningGroupBehaviorControlRefArray();

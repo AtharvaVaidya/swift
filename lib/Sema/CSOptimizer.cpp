@@ -17,6 +17,7 @@
 #include "OpenedExistentials.h"
 #include "Relation.h"
 #include "TypeChecker.h"
+#include "CachedParameterListInfo.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -1572,8 +1573,8 @@ static DisjunctionInfo computeDisjunctionInfo(
         decl->hasCurriedSelf() &&
         doesMemberRefApplyCurriedSelf(choice.getBaseType(), decl);
 
-    ParameterListInfo paramListInfo(overloadType->getParams(), decl,
-                                    hasAppliedSelf);
+    const auto &paramListInfo = getCachedParameterListInfo(
+        cs.getASTContext(), overloadType->getParams(), decl, hasAppliedSelf);
 
     MatchCallArgumentListener listener;
     return matchCallArguments(argsWithLabels, overloadType->getParams(),

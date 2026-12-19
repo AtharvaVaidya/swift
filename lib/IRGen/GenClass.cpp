@@ -14,6 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/Basic/ForkShared.h"
 #include "GenClass.h"
 
 #include "swift/ABI/Class.h"
@@ -1044,6 +1045,17 @@ void irgen::emitPartialClassDeallocation(IRGenFunction &IGF,
 /// emitClassDecl - Emit all the declarations associated with this class type.
 void IRGenModule::emitClassDecl(ClassDecl *D) {
   PrettyStackTraceDecl prettyStackTrace("emitting class metadata for", D);
+
+  // Edit-loop reuse: no declaration changed, so the running image's class
+  // metadata (whose method descriptors point at functions not emitted here)
+  // is still right.
+  if (fork_shared::ReuseLocalTypes) {
+    if (auto *SF = D->getParentSourceFile())
+      if (SF->isPrimary()) {
+        emitNestedTypeDecls(D->getMembers());
+        return;
+      }
+  }
 
   SILType selfType = getSelfType(D);
   auto &classTI = getTypeInfo(selfType).as<ClassTypeInfo>();

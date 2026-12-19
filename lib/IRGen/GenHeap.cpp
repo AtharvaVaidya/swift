@@ -26,6 +26,11 @@
 #include "llvm/Support/SipHash.h"
 
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/ForkShared.h"
+#include "swift/AST/ASTMangler.h"
+#include "llvm/Support/xxhash.h"
+#include "llvm/Support/Format.h"
+#include "llvm/IR/Module.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
@@ -556,13 +561,75 @@ static llvm::Constant *buildPrivateMetadata(IRGenModule &IGM,
                                                       indices);
 }
 
+/// Closure contexts with the same concrete capture layout have identical
+/// destructors. Share one per layout: linkonce_odr hidden across the files of
+/// a module, and (with forked workers) defined by only one worker.
+static llvm::Constant *getSharedDtorFn(IRGenModule &IGM,
+                                       const HeapLayout &layout,
+                                       const llvm::Twine &layoutName) {
+  static bool enabled = ::getenv("SWIFT_SHARE_CONTEXT_DTORS") != nullptr;
+  static bool why = ::getenv("SWIFT_SHARE_CONTEXT_DTORS_WHY") != nullptr;
+  if (why && enabled)
+    llvm::errs() << "ctxdtor: bindings=" << layout.hasBindings()
+                 << " fixed=" << layout.isFixedLayout() << " n="
+                 << layout.getElements().size() << "\n";
+  if (!enabled || layout.hasBindings() ||
+      IGM.Context.LangOpts.hasFeature(Feature::Embedded))
+    return createDtorFn(IGM, layout, layoutName);
+  std::string key;
+  Mangle::ASTMangler mangler(IGM.Context);
+  for (auto &elt : layout.getElements()) {
+    if (elt.getKind() == ElementLayout::Kind::EmptyTailAllocatedCType) {
+      if (why) llvm::errs() << "ctxdtor: kind " << unsigned(elt.getKind()) << "\n";
+      return createDtorFn(IGM, layout, layoutName);
+    }
+    key += std::to_string(unsigned(elt.getKind())) + ":";
+    key += std::to_string(elt.getKind() == ElementLayout::Kind::Fixed
+                              ? elt.getByteOffset().getValue() : ~0ull);
+    key += ",";
+  }
+  key += std::to_string(layout.getSize().getValue()) + "/" +
+         std::to_string(layout.getAlignment().getValue()) + "|";
+  for (auto ty : layout.getElementTypes()) {
+    if (!ty || ty.hasArchetype() || ty.hasTypeParameter() ||
+        ty.hasLocalArchetype() || ty.getASTType()->hasOpenedExistential()) {
+      if (why) llvm::errs() << "ctxdtor: type " << (ty ? ty.getAsString() : "null") << "\n";
+      return createDtorFn(IGM, layout, layoutName);
+    }
+    key += ty.isAddress() ? "A" : "O";
+    key += mangler.mangleTypeWithoutPrefix(ty.getASTType());
+    key += ";";
+  }
+  llvm::SmallString<64> fnName;
+  llvm::raw_svector_ostream os(fnName);
+  os << "__swift_ctxdtor_" << llvm::format_hex_no_prefix(
+                                  llvm::xxh3_64bits(key), 16);
+  if (auto *existing = IGM.Module.getFunction(fnName))
+    return existing;
+  if (fork_shared::HelperTable && !fork_shared::claimHelper(fnName)) {
+    llvm::Function *decl = llvm::Function::Create(
+        IGM.DeallocatingDtorTy, llvm::Function::ExternalLinkage, fnName,
+        &IGM.Module);
+    decl->setVisibility(llvm::GlobalValue::HiddenVisibility);
+    decl->setCallingConv(IGM.SwiftCC);
+    return decl;
+  }
+  llvm::Function *fn = createDtorFn(IGM, layout, layoutName);
+  fn->setName(fnName);
+  fn->setLinkage(fork_shared::HelperTable
+                     ? llvm::GlobalValue::WeakODRLinkage
+                     : llvm::GlobalValue::LinkOnceODRLinkage);
+  fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+  return fn;
+}
+
 llvm::Constant *
 HeapLayout::getPrivateMetadata(IRGenModule &IGM,
                                llvm::Constant *captureDescriptor,
                                const llvm::Twine &name) const {
   if (!privateMetadata)
     privateMetadata = buildPrivateMetadata(
-        IGM, *this, createDtorFn(IGM, *this, name), captureDescriptor,
+        IGM, *this, getSharedDtorFn(IGM, *this, name), captureDescriptor,
         MetadataKind::HeapLocalVariable);
   return privateMetadata;
 }

@@ -44,6 +44,7 @@
 #include "swift/AST/TypeVisitor.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/ForkShared.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/FileSystem.h"
 #include "swift/Basic/LLVMExtras.h"
@@ -2758,7 +2759,17 @@ bool Serializer::isDeclXRef(const Decl *D) const {
   const DeclContext *topLevel = D->getDeclContext()->getModuleScopeContext();
   if (topLevel->getParentModule() != M)
     return true;
-  if (!SF || topLevel == SF || topLevel == SF->getSynthesizedFile())
+  if (!SF) {
+    // Building one part of a module: decls of files outside the part are
+    // referenced, not serialized, exactly as from a per-file partial module.
+    if (auto *topSF = dyn_cast<SourceFile>(topLevel))
+      return !fork_shared::inPart(topSF->getFilename());
+    if (auto *synth = dyn_cast<SynthesizedFileUnit>(topLevel))
+      if (auto *parentSF = dyn_cast<SourceFile>(&synth->getFileUnit()))
+        return !fork_shared::inPart(parentSF->getFilename());
+    return false;
+  }
+  if (topLevel == SF || topLevel == SF->getSynthesizedFile())
     return false;
   // Special-case for SIL generic parameter decls, which don't have a real
   // DeclContext.
@@ -7209,7 +7220,12 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
       Scratch.push_back(synthesizedFile);
     files = llvm::ArrayRef(Scratch);
   } else {
+    static bool primariesOnly = ::getenv("SWIFT_SERIALIZE_PRIMARIES_ONLY");
     for (auto file : M->getFiles()) {
+      if (auto *srcFile = dyn_cast<SourceFile>(file))
+        if ((primariesOnly && !srcFile->isPrimary()) ||
+            !fork_shared::inPart(srcFile->getFilename()))
+          continue;
       Scratch.push_back(file);
       if (auto *synthesizedFile = file->getSynthesizedFile())
         Scratch.push_back(synthesizedFile);

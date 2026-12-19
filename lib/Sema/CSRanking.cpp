@@ -15,6 +15,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "TypeChecker.h"
+#include "CachedParameterListInfo.h"
 #include "Relation.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/GenericSignature.h"
@@ -774,7 +775,8 @@ bool CompareDeclSpecializationRequest::evaluate(
     //       the future instead of re-implementing `matchCallArguments`.
     if (containsPackExpansionType(params1) ||
         containsPackExpansionType(params2)) {
-      ParameterListInfo paramListInfo(params2, decl2, decl2->hasCurriedSelf());
+      const auto &paramListInfo = getCachedParameterListInfo(
+          cs.getASTContext(), params2, decl2, decl2->hasCurriedSelf());
 
       MatchCallArgumentListener listener;
       SmallVector<AnyFunctionType::Param> args(params1);
@@ -901,7 +903,8 @@ bool CompareDeclSpecializationRequest::evaluate(
         return true;
       };
 
-      ParameterListInfo paramInfo(params2, decl2, decl2->hasCurriedSelf());
+      const auto &paramInfo = getCachedParameterListInfo(
+          cs.getASTContext(), params2, decl2, decl2->hasCurriedSelf());
       auto params2ForMatching = params2;
       if (compareTrailingClosureParamsSeparately) {
         --numParams1;

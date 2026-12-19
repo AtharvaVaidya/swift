@@ -421,6 +421,9 @@ public:
   std::optional<unsigned>
   getIDForBufferIdentifier(StringRef BufIdentifier) const;
 
+  /// Warm daemon: make the next lookup of any file read it from disk again.
+  void forgetBufferIdentifiers() { BufIdentIDMap.clear(); }
+
   /// Returns the identifier for the buffer with the given ID.
   ///
   /// \p BufferID must be a valid buffer ID.

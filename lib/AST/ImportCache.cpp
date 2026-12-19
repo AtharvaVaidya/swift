@@ -456,3 +456,15 @@ bool ImportCache::isWeakImportedBy(const ModuleDecl *mod,
   return std::find(weakImports.begin(), weakImports.end(), mod)
       != weakImports.end();
 }
+
+void ImportCache::setCachedImportedLookup(ASTContext &ctx,
+                                          const ImportedLookupKey &key,
+                                          ArrayRef<ValueDecl *> decls) {
+  ImportedLookupCache[key] = ctx.AllocateCopy(decls);
+}
+
+void ImportCache::setCachedRawImportedLookup(
+    ASTContext &ctx, const RawImportedLookupKey &key,
+    ArrayRef<RawImportedResult> results) {
+  RawImportedLookupCache[key] = ctx.AllocateCopy(results);
+}

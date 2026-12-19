@@ -1660,3 +1660,11 @@ def disable_experimental_parser_round_trip : Flag<["-"],
   "disable-experimental-parser-round-trip">,
   HelpText<"Disable round trip through the new swift parser">,
   Flags<[FrontendOption, NoDriverOption, HelpHidden, ModuleInterfaceOptionIgnorable]>;
+
+// Vendor flags passed by the IDE build system; accepted and ignored.
+let Flags = [FrontendOption, NoDriverOption] in {
+def emit_localized_strings : Flag<["-"], "emit-localized-strings">,
+  HelpText<"Accepted for compatibility; ignored">;
+def emit_localized_strings_path : Separate<["-"], "emit-localized-strings-path">,
+  HelpText<"Accepted for compatibility; ignored">;
+}

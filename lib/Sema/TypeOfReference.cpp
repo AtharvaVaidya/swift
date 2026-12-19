@@ -2164,6 +2164,45 @@ DeclReferenceType ConstraintSystem::getTypeOfMemberReference(
       choice, useDC, locator, openedType, thrownErrorType);
 }
 
+/// Returns \p type reduced with respect to \p sig.
+///
+/// The solver computes the effective type of every overload choice when it
+/// creates a disjunction, and the same declarations (SwiftUI modifiers,
+/// operators, initializers) appear in many disjunctions, so their types are
+/// reduced over and over. Reduction is a pure function of the (uniqued)
+/// type and the signature, so memoize it for types that outlive the solver.
+static Type getReducedTypeMemoized(ASTContext &ctx, Type type,
+                                   GenericSignature sig) {
+  if (type->getRecursiveProperties().isSolverAllocated())
+    return type->getReducedType(sig);
+
+  struct Cache {
+    ASTContext *ctx = nullptr;
+    llvm::DenseMap<std::pair<TypeBase *, const GenericSignatureImpl *>,
+                   TypeBase *>
+        map;
+  };
+  static thread_local Cache cache;
+  if (cache.ctx != &ctx) {
+    cache.map.clear();
+    cache.ctx = &ctx;
+    ASTContext *registered = &ctx;
+    ctx.addCleanup([registered] {
+      if (cache.ctx == registered) {
+        cache.map.clear();
+        cache.ctx = nullptr;
+      }
+    });
+  }
+  auto key = std::make_pair(type.getPointer(), sig.getPointer());
+  auto found = cache.map.find(key);
+  if (found != cache.map.end())
+    return found->second;
+  Type reduced = type->getReducedType(sig);
+  cache.map[key] = reduced.getPointer();
+  return reduced;
+}
+
 Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
                                                 const OverloadChoice &overload,
                                                 DeclContext *useDC) {
@@ -2321,7 +2360,7 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
   }
 
   if (genericSig)
-    type = type->getReducedType(genericSig);
+    type = getReducedTypeMemoized(getASTContext(), type, genericSig);
 
   return type;
 }

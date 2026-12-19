@@ -200,6 +200,9 @@ public:
   /// Wait for a message from plugin and returns it.
   llvm::Expected<std::string> waitForNextMessage() override;
 
+  /// In a forked child: forget the parent's plugin process without killing it.
+  void detachAfterFork();
+
   llvm::sys::procid_t getPid() { return Process->process.Pid; }
   llvm::sys::process_t getProcess() { return Process->process.Process; }
 };
@@ -231,6 +234,9 @@ public:
   /// If \p path plugin is already loaded, this returns the cached object.
   llvm::Expected<CompilerPlugin *> loadExecutablePlugin(llvm::StringRef path,
                                                         bool disableSandbox);
+
+  /// In a forked child: let every executable plugin respawn on next use.
+  void detachAfterFork();
 };
 
 } // namespace swift

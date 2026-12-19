@@ -299,6 +299,7 @@ public:
   /// Whether this source file is a primary file, meaning that we're generating
   /// code for it. Note this method returns \c false in WMO.
   bool isPrimary() const { return IsPrimary; }
+  void setIsPrimary(bool value) { IsPrimary = value; }
 
   /// Retrieve the \c ExportedSourceFile instance produced by ASTGen, which
   /// includes the SourceFileSyntax node corresponding to this source file.

@@ -490,7 +490,46 @@ SourceManager::findBufferContainingLocInternal(SourceLoc Loc) const {
 
   // If the cache is out-of-date, update it now.
   unsigned numBuffers = LLVMSourceMgr.getNumBuffers();
-  if (numBuffers != LocCache.numBuffersOriginal) {
+  if (numBuffers > LocCache.numBuffersOriginal &&
+      LocCache.numBuffersOriginal != 0) {
+    // Buffers are only ever appended, so merge the new ones into the existing
+    // sorted, uniqued list instead of re-sorting every buffer. Each insertion
+    // keeps the invariants the full sort + unique below establishes: ordered
+    // by start pointer, and for identical ranges only the highest-numbered
+    // buffer survives (new IDs are always higher than existing ones).
+    // Without this, every macro expansion buffer re-sorted all buffers,
+    // making macro-heavy modules quadratic in the number of expansions.
+    auto startOf = [&](unsigned id) {
+      return (const char *)getRangeForBuffer(id).getStart()
+          .getOpaquePointerValue();
+    };
+    BufferIDSameRange same{this};
+    std::less<const char *> ptrLess;
+    for (unsigned id = LocCache.numBuffersOriginal + 1; id <= numBuffers;
+         ++id) {
+      const char *start = startOf(id);
+      auto pos = std::lower_bound(
+          LocCache.sortedBuffers.begin(), LocCache.sortedBuffers.end(), start,
+          [&](unsigned lhs, const char *rhs) {
+            return ptrLess(startOf(lhs), rhs);
+          });
+      // A buffer with an identical range (an alias) is superseded by the new,
+      // higher-numbered buffer, exactly as the unique step below would do.
+      bool replaced = false;
+      for (auto it = pos;
+           it != LocCache.sortedBuffers.end() && startOf(*it) == start; ++it) {
+        if (same(id, *it)) {
+          *it = id;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced)
+        LocCache.sortedBuffers.insert(pos, id);
+    }
+    LocCache.numBuffersOriginal = numBuffers;
+    LocCache.lastBufferID = std::nullopt;
+  } else if (numBuffers != LocCache.numBuffersOriginal) {
     LocCache.sortedBuffers.assign(std::begin(range(1, numBuffers + 1)),
                                   std::end(range(1, numBuffers + 1)));
     LocCache.numBuffersOriginal = numBuffers;

@@ -560,6 +560,37 @@ class CompilerInstance {
 
   bool isWholeModuleCompilation() const { return PrimaryBufferIDs.empty(); }
 
+  /// Fork worker processes that each take a share of the primaries, after
+  /// imports are resolved once. Returns only in a worker (or if not forking).
+public:
+  /// Warm daemon child: adopt the per-job options of \p newInvocation
+  /// (inputs, outputs, codegen) and read the source files again. Must be
+  /// called before the main module is created.
+  bool reloadInputsForWarmFork(const CompilerInvocation &newInvocation);
+
+  /// Warm daemon: load every module the inputs import, so forked children
+  /// find them already in the ASTContext.
+  void preloadImportsForWarmDaemon();
+
+  /// Warm daemon with edit-loop reuse: resolve imports and check every
+  /// declaration of the single primary file with its bodies skipped, before
+  /// parking. Returns false if this job can't be served that way.
+  bool prepareWarmDeclDaemon();
+
+  /// Warm daemon child after prepareWarmDeclDaemon: adopt the job's outputs,
+  /// re-read the primary file and check only the bodies that changed. Returns
+  /// 0, or 223 if declarations changed and the daemon must be restarted.
+  int applyWarmDeclEdit(const CompilerInvocation &newInvocation);
+
+private:
+  void forkPrimaryWorkersIfRequested();
+
+
+
+  /// In a forked emitter child: drop all primaries (whole-module), skip
+  /// non-inlinable bodies, and type-check what module emission needs.
+  void typeCheckForForkedModuleEmission(llvm::ArrayRef<SourceFile *> primaries);
+
 public:
   // Out of line to avoid having to import SILModule.h.
   CompilerInstance();
@@ -861,6 +892,10 @@ public:
   const PrimarySpecificPaths &
   getPrimarySpecificPathsForSourceFile(const SourceFile &SF) const;
 };
+
+/// Set by the frontend tool: emits the main module's .swiftmodule at \p path
+/// from an already type-checked whole-module instance. Returns exit status.
+extern int (*ForkEmitModuleHook)(CompilerInstance &, llvm::StringRef path);
 
 } // namespace swift
 
