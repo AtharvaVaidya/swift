@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace swift {
@@ -28,6 +29,21 @@ const std::vector<const void *> &editedBodies();
 /// SILGen and IRGen work only on the edited bodies (and what they need)
 /// instead of the whole file. Off with SWIFT_REUSE_SILGEN_FILE=1.
 bool editedOnly();
+/// Warm daemon: a SIL module for the primary file, made before forking, that
+/// already holds what lowering the file deserialized from other modules.
+/// Taken (owned) by the first lowering that uses it.
+extern void *ParkedSILModule;
+/// This lowering took the parked module: what it deserialized is linked.
+extern bool UsingParkedSILModule;
+/// Warm daemon: remember serialized-linkage lookups for the forked requests.
+extern bool CacheLinkageLookups;
+/// A remembered lookup of \p name asked with linkage \p before, if any.
+bool knownLinkage(llvm::StringRef name, uint8_t before, uint8_t &after);
+void rememberLinkage(llvm::StringRef name, uint8_t before, uint8_t after);
+/// Lookups made since the fork, one "name before after" line each.
+const std::string &newLinkageLines();
+/// Read lines written by newLinkageLines() into the remembered lookups.
+void rememberLinkageLines(llvm::StringRef lines);
 
 
 /// When non-null, a table in memory shared by all workers forked from one

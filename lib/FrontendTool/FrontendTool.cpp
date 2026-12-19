@@ -2131,6 +2131,7 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
 static std::chrono::steady_clock::time_point warmStart;
 static std::chrono::steady_clock::time_point warmAccepted;
 static bool warmTimes = false;
+static void noteDeserializedForParkedModule(SILModule &M);
 static void warmMark(const char *stage) {
   if (!warmTimes)
     return;
@@ -2180,7 +2181,7 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath,
                     !::getenv("SWIFT_REUSE_HASH_ALL");
   llvm::StringMap<uint64_t> current;
   for (SILFunction &F : M) {
-    if (!F.isDefinition())
+    if (!F.isDefinition() || F.wasDeserializedCanonical())
       continue;
     if (onlyEdited && !ownedByEditedBody(F)) {
       auto it = baseline.find(F.getName());
@@ -2226,7 +2227,7 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath,
   };
   llvm::DenseMap<SILFunction *, SmallVector<SILFunction *, 4>> callers;
   for (SILFunction &F : M) {
-    if (!F.isDefinition())
+    if (!F.isDefinition() || F.wasDeserializedCanonical())
       continue;
     for (auto &BB : F)
       for (auto &I : BB) {
@@ -2281,7 +2282,7 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath,
   // Roots: everything that changed, plus anything that can't be referenced
   // from outside and isn't a plain local helper (e.g. hidden linkage).
   for (SILFunction &F : M) {
-    if (!F.isDefinition())
+    if (!F.isDefinition() || F.wasDeserializedCanonical())
       continue;
     bool local = F.getLinkage() == SILLinkage::Private ||
                  F.getLinkage() == SILLinkage::Shared;
@@ -2340,6 +2341,8 @@ static void applyReuseBaseline(SILModule &M, StringRef outputPath,
     reused << "#declarations-unchanged\n";
   unsigned dropped = 0;
   for (SILFunction &F : M) {
+    if (F.wasDeserializedCanonical())
+      continue;
     if (!F.isDefinition()) {
       // Bodies skipped by sema are this file's too; the image keeps them.
       if (auto *DC = F.getDeclContext())
@@ -2524,6 +2527,7 @@ static bool performCompileStepsPostSILGen(
   if (Context.hadError())
     return !opts.AllowModuleWithCompilerErrors;
 
+  noteDeserializedForParkedModule(*SM);
   warmMark("SILGen and mandatory passes");
   runSILLoweringPasses(*SM);
   warmMark("SIL lowering");
@@ -2830,6 +2834,71 @@ static bool sameJobShape(ArrayRef<const char *> a, ArrayRef<std::string> b) {
          shape(b, [](const std::string &x) { return x; });
 }
 
+// The parked SIL module learns: each request lists the functions it had to
+// deserialize, and the daemon loads them into the module after replying.
+static llvm::StringSet<> parkedNames;
+static std::string linkedListPath() {
+  const char *baseline = ::getenv("SWIFT_REUSE_BASELINE");
+  return baseline ? std::string(baseline) + ".linked" : std::string();
+}
+static void noteDeserializedForParkedModule(SILModule &M) {
+  std::string path = linkedListPath();
+  if (!fork_shared::UsingParkedSILModule || path.empty())
+    return;
+  std::string names;
+  for (SILFunction &F : M)
+    if (F.isDefinition() && F.wasDeserializedCanonical() &&
+        !parkedNames.count(F.getName()))
+      names += F.getName().str() + "\n";
+  const std::string &lines = fork_shared::newLinkageLines();
+  if (!names.empty()) {
+    std::error_code ec;
+    llvm::raw_fd_ostream out(path, ec, llvm::sys::fs::OF_Append);
+    out << names;
+  }
+  if (!lines.empty()) {
+    std::error_code ec;
+    llvm::raw_fd_ostream out(path + ".linkage", ec, llvm::sys::fs::OF_Append);
+    out << lines;
+  }
+}
+static void learnParkedSILModule() {
+  auto *M = static_cast<SILModule *>(fork_shared::ParkedSILModule);
+  std::string path = linkedListPath();
+  if (!M || path.empty())
+    return;
+  if (auto lines = llvm::MemoryBuffer::getFile(path + ".linkage")) {
+    ::unlink((path + ".linkage").c_str());
+    fork_shared::rememberLinkageLines((*lines)->getBuffer());
+    if (::getenv("SWIFT_REUSE_TRACE"))
+      llvm::errs() << "[warm] learned " << (*lines)->getBuffer().size()
+                   << " bytes of linkage lookups\n";
+  }
+  auto list = llvm::MemoryBuffer::getFile(path);
+  if (!list)
+    return;
+  ::unlink(path.c_str());
+  SmallVector<StringRef, 64> names;
+  (*list)->getBuffer().split(names, '\n', -1, false);
+  unsigned loaded = 0;
+  for (StringRef name : names)
+    if (parkedNames.insert(name).second &&
+        M->loadFunction(name, SILModule::LinkingMode::LinkNormal))
+      ++loaded;
+  for (SILFunction &F : *M)
+    if (F.isDefinition() && F.wasDeserializedCanonical()) {
+      // Loaded by name, a non-ABI function keeps its serialized linkage; reached
+      // through a reference, as in a request, it becomes shared.
+      if (F.getLinkage() == SILLinkage::PublicNonABI ||
+          F.getLinkage() == SILLinkage::PackageNonABI)
+        F.setLinkage(SILLinkage::Shared);
+      parkedNames.insert(F.getName());
+    }
+  if (::getenv("SWIFT_REUSE_TRACE"))
+    llvm::errs() << "[warm] parked SIL module learned " << loaded
+                 << " functions\n";
+}
+
 static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
                          std::vector<std::string> &newArgs,
                          std::string &newCwd) {
@@ -2893,6 +2962,7 @@ static int runWarmDaemon(const char *socketPath, ArrayRef<const char *> args,
     int code = pid < 0 ? 224 : WIFEXITED(status) ? WEXITSTATUS(status)
                                                   : 128 + WTERMSIG(status);
     reply(code);
+    learnParkedSILModule();
     if (code == 223) { // the declarations this daemon checked are stale
       ::unlink(socketPath);
       ::_exit(0);
@@ -3092,13 +3162,40 @@ int swift::performFrontend(ArrayRef<const char *> Args,
       // Lower the file once and throw the result away: what that loads from
       // imported modules (declarations, conformances, type lowerings) then
       // comes with every forked request instead of being loaded again.
-      SILOptions silOpts = Instance->getInvocation().getSILOptions();
-      IRGenOptions irgenOpts = Instance->getInvocation().getIRGenOptions();
+      // Options outlive this block: a parked SIL module refers to them.
+      auto *silOpts = new SILOptions(Instance->getInvocation().getSILOptions());
+      auto *irgenOpts =
+          new IRGenOptions(Instance->getInvocation().getIRGenOptions());
+      std::vector<std::string> linked;
+      fork_shared::CacheLinkageLookups = !::getenv("SWIFT_WARM_NO_PARKED_SIL");
       for (auto *primary : Instance->getPrimarySourceFiles()) {
         auto SM = performASTLowering(*primary, Instance->getSILTypes(),
-                                     silOpts, &irgenOpts);
+                                     *silOpts, irgenOpts);
         runSILDiagnosticPasses(*SM);
+        for (SILFunction &F : *SM)
+          if (F.isDefinition() && F.wasDeserializedCanonical())
+            linked.push_back(F.getName().str());
         runSILLoweringPasses(*SM);
+      }
+      // Deserialize those functions once, into the module a request lowers
+      // its edited bodies into, so the mandatory linker finds them there.
+      auto primaries = Instance->getPrimarySourceFiles();
+      if (primaries.size() == 1 && !::getenv("SWIFT_WARM_NO_PARKED_SIL")) {
+        auto SM = SILModule::createEmptyModule(primaries.front(),
+                                               Instance->getSILTypes(),
+                                               *silOpts, irgenOpts);
+        for (auto &name : linked)
+          SM->loadFunction(name, SILModule::LinkingMode::LinkNormal);
+        for (SILFunction &F : *SM)
+          if (F.isDefinition() && F.wasDeserializedCanonical())
+            parkedNames.insert(F.getName());
+        // What earlier daemons learned for this file.
+        fork_shared::ParkedSILModule = SM.get();
+        learnParkedSILModule();
+        fork_shared::ParkedSILModule = SM.release();
+        if (::getenv("SWIFT_REUSE_TRACE"))
+          llvm::errs() << "[warm] parked a SIL module with " << linked.size()
+                       << " deserialized functions\n";
       }
     }
     if (warmDecls && !::getenv("SWIFT_WARM_NO_LINKLIBS"))

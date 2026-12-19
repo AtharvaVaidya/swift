@@ -842,6 +842,13 @@ SILFunction *SILGenModule::getFunction(SILDeclRef constant,
 
   F->setDeclRef(constant);
 
+  // A function a parked module deserialized by name has no declaration for a
+  // location; referenced from here first, it would have this one. (IRGen asks
+  // it, e.g. whether an opaque result's descriptor belongs in this object.)
+  if (fork_shared::UsingParkedSILModule && F->wasDeserializedCanonical() &&
+      !F->getLocation().getAsASTNode<ValueDecl>() && constant.hasDecl())
+    F->setDebugScope(new (M) SILDebugScope(getBestLocation(constant), F));
+
   assert(F && "SILFunction should have been defined");
 
   emittedFunctions[constant] = F;
@@ -2367,8 +2374,18 @@ ASTLoweringRequest::evaluate(Evaluator &evaluator,
     return evaluateOrFatal(evaluator, ParseSILModuleRequest{desc});
   }
 
-  auto silMod = SILModule::createEmptyModule(desc.context, desc.conv,
-                                             desc.opts, desc.irgenOptions);
+  std::unique_ptr<SILModule> silMod;
+  if (auto *parked = static_cast<SILModule *>(fork_shared::ParkedSILModule))
+    if (fork_shared::editedOnly() &&
+        parked->getAssociatedContext() ==
+            desc.context.dyn_cast<FileUnit *>()) {
+      fork_shared::ParkedSILModule = nullptr;
+      fork_shared::UsingParkedSILModule = true;
+      silMod.reset(parked);
+    }
+  if (!silMod)
+    silMod = SILModule::createEmptyModule(desc.context, desc.conv, desc.opts,
+                                          desc.irgenOptions);
 
   auto &ctx = silMod->getASTContext();
   FrontendStatsTracer tracer(ctx.Stats, "SILGen");

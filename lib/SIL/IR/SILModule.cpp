@@ -37,6 +37,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/YAMLTraits.h"
 #include <functional>
+#include "swift/Basic/ForkShared.h"
 using namespace swift;
 using namespace Lowering;
 
@@ -425,7 +426,20 @@ SILFunction *SILModule::loadFunction(StringRef name, LinkingMode LinkMode,
 }
 
 void SILModule::updateFunctionLinkage(SILFunction *F) {
+  // The answer depends only on the name, the linkage asked about and the
+  // serialized modules; a warm daemon's requests inherit what it looked up.
+  bool cache = fork_shared::CacheLinkageLookups;
+  uint8_t known;
+  if (cache && fork_shared::knownLinkage(F->getName(),
+                                         uint8_t(F->getLinkage()), known)) {
+    F->setLinkage(SILLinkage(known));
+    return;
+  }
+  SILLinkage before = F->getLinkage();
   getSILLoader()->lookupSILFunction(F, /*onlyUpdateLinkage*/ true);
+  if (cache)
+    fork_shared::rememberLinkage(F->getName(), uint8_t(before),
+                                 uint8_t(F->getLinkage()));
 }
 
 bool SILModule::linkFunction(SILFunction *F, SILModule::LinkingMode Mode) {

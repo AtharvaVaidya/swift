@@ -15,6 +15,7 @@
 #include "swift/Demangling/Demangle.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
+#include "swift/Basic/ForkShared.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/Serialization/SerializedSILLoader.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
@@ -44,7 +45,11 @@ public:
   void run() override {
     SILModule &M = *getModule();
     for (auto &Fn : M)
-      if (M.linkFunction(&Fn, LinkMode))
+      // A parked module's deserialized functions were linked before the fork;
+      // what they bring in now is linked through the functions that use it.
+      if (!(fork_shared::UsingParkedSILModule && Fn.wasDeserializedCanonical() &&
+            LinkMode == SILModule::LinkingMode::LinkNormal) &&
+          M.linkFunction(&Fn, LinkMode))
         invalidateAnalysis(&Fn, SILAnalysis::InvalidationKind::Everything);
 
     // In embedded Swift, the stdlib contains all the runtime functions needed

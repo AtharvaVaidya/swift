@@ -3,7 +3,9 @@
 #include "llvm/Support/xxhash.h"
 #include <sys/mman.h>
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <cstdlib>
 
@@ -13,6 +15,40 @@ std::atomic<uint64_t> *fork_shared::HelperTable = nullptr;
 size_t fork_shared::HelperTableSlots = 0;
 bool fork_shared::ReuseLocalTypes = false;
 bool fork_shared::ReplaceOriginalBodyRange = false;
+void *fork_shared::ParkedSILModule = nullptr;
+bool fork_shared::UsingParkedSILModule = false;
+bool fork_shared::CacheLinkageLookups = false;
+
+static llvm::StringMap<std::pair<uint8_t, uint8_t>> linkageAnswers;
+static std::string linkageLines;
+bool fork_shared::knownLinkage(llvm::StringRef name, uint8_t before,
+                               uint8_t &after) {
+  auto found = linkageAnswers.find(name);
+  if (found == linkageAnswers.end() || found->second.first != before)
+    return false;
+  after = found->second.second;
+  return true;
+}
+void fork_shared::rememberLinkage(llvm::StringRef name, uint8_t before,
+                                  uint8_t after) {
+  linkageAnswers[name] = {before, after};
+  linkageLines += (name + " " + llvm::Twine(unsigned(before)) + " " +
+                   llvm::Twine(unsigned(after)) + "\n")
+                      .str();
+}
+const std::string &fork_shared::newLinkageLines() { return linkageLines; }
+void fork_shared::rememberLinkageLines(llvm::StringRef lines) {
+  while (!lines.empty()) {
+    auto [line, rest] = lines.split('\n');
+    lines = rest;
+    auto [name, nums] = line.split(' ');
+    auto [b, a] = nums.split(' ');
+    unsigned before, after;
+    if (!name.empty() && !b.getAsInteger(10, before) &&
+        !a.getAsInteger(10, after))
+      linkageAnswers[name] = {uint8_t(before), uint8_t(after)};
+  }
+}
 
 static llvm::SmallPtrSet<const void *, 8> editedBodySet;
 static std::vector<const void *> editedBodyList;
