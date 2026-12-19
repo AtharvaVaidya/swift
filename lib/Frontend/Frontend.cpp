@@ -1671,12 +1671,38 @@ static unsigned long long forkTraceInstructions() {
     return ru.ri_instructions;
   return 0;
 }
+static std::string forkTraceFile;
 static void forkTraceAtExit() {
   struct rusage ru;
   ::getrusage(RUSAGE_SELF, &ru);
   double cpu = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6;
-  ::fprintf(stderr, "[fork-trace] worker %u files %zu done at %.2fs (user cpu incl parent %.2fs) instructions %llu\n",
-            forkTraceWorker, forkTraceFiles, forkTraceSecs(), cpu, forkTraceInstructions());
+  ::fprintf(stderr, "[fork-trace] worker %u files %zu done at %.2fs (user cpu incl parent %.2fs) instructions %llu%s%s\n",
+            forkTraceWorker, forkTraceFiles, forkTraceSecs(), cpu, forkTraceInstructions(),
+            forkTraceFile.empty() ? "" : " file ", forkTraceFile.c_str());
+}
+
+/// SWIFT_FORK_COSTS=<file>: lines of "<cost> <source path>" (e.g. the
+/// instructions one worker took for that file alone, from SWIFT_FORK_PER_FILE
+/// with SWIFT_FORK_TRACE). Workers are balanced on these costs; files not
+/// listed are costed by size, scaled by the listed files' cost per byte.
+static llvm::StringMap<double> loadForkCosts() {
+  llvm::StringMap<double> costs;
+  const char *path = ::getenv("SWIFT_FORK_COSTS");
+  if (!path)
+    return costs;
+  auto buffer = llvm::MemoryBuffer::getFile(path);
+  if (!buffer)
+    return costs;
+  llvm::StringRef rest = (*buffer)->getBuffer();
+  while (!rest.empty()) {
+    auto [line, tail] = rest.split('\n');
+    rest = tail;
+    auto [cost, file] = line.trim().split(' ');
+    double value = 0;
+    if (!file.empty() && !cost.getAsDouble(value))
+      costs[file.trim()] = value;
+  }
+  return costs;
 }
 
 // Level 1: every declaration's signature. Level 2: types, stored
@@ -1733,6 +1759,21 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
   std::vector<std::pair<size_t, SourceFile *>> sized;
   for (auto *SF : primaries)
     sized.push_back({SM.getEntireTextForBuffer(SF->getBufferID()).size(), SF});
+  if (auto costs = loadForkCosts(); !costs.empty()) {
+    double knownCost = 0, knownSize = 0;
+    std::vector<double> cost(sized.size(), -1);
+    for (size_t i = 0; i < sized.size(); ++i) {
+      auto found = costs.find(sized[i].second->getFilename());
+      if (found == costs.end())
+        continue;
+      cost[i] = found->second;
+      knownCost += found->second;
+      knownSize += sized[i].first;
+    }
+    double perByte = knownSize > 0 ? knownCost / knownSize : 1;
+    for (size_t i = 0; i < sized.size(); ++i)
+      sized[i].first = size_t((cost[i] >= 0 ? cost[i] : sized[i].first * perByte) / 1000);
+  }
   std::stable_sort(sized.begin(), sized.end(),
                    [](auto &a, auto &b) { return a.first > b.first; });
   std::vector<size_t> load(workers, 0);
@@ -1754,6 +1795,8 @@ void CompilerInstance::forkPrimaryWorkersIfRequested() {
     if (trace) {
       forkTraceWorker = w;
       forkTraceFiles = files.size();
+      if (files.size() == 1)
+        forkTraceFile = files[0]->getFilename().str();
       ::atexit(forkTraceAtExit);
     }
     PrimaryBufferIDs.clear();
