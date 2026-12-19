@@ -2203,9 +2203,132 @@ static Type getReducedTypeMemoized(ASTContext &ctx, Type type,
   return reduced;
 }
 
+namespace {
+/// Effective overload types of function declarations that do not depend on
+/// the constraint system computing them, along with the references recorded
+/// while computing them so that a reuse records the same dependencies.
+struct EffectiveOverloadTypeMemo {
+  struct Entry {
+    TypeBase *type = nullptr;
+    std::vector<evaluator::DependencyRecorder::RecordedItem> refs;
+    /// Whether \c type and \c refs are set. The first computation can load
+    /// members or conformances lazily and record references that later
+    /// computations do not, so only a later computation is stored.
+    bool stored = false;
+  };
+  using Key = std::tuple<const void *, const void *, const void *, unsigned>;
+
+  ASTContext *ctx = nullptr;
+  llvm::DenseMap<Key, Entry> map;
+
+  static EffectiveOverloadTypeMemo &get(ASTContext &ctx) {
+    static thread_local EffectiveOverloadTypeMemo memo;
+    if (memo.ctx != &ctx) {
+      memo.map.clear();
+      memo.ctx = &ctx;
+      ASTContext *registered = &ctx;
+      ctx.addCleanup([registered] {
+        if (memo.ctx == registered) {
+          memo.map.clear();
+          memo.ctx = nullptr;
+        }
+      });
+    }
+    return memo;
+  }
+};
+} // end anonymous namespace
+
+static bool shouldVerifySemaCaches() {
+  static const bool verify = ::getenv("SWIFT_VERIFY_SEMA_CACHES") != nullptr;
+  return verify;
+}
+
 Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
                                                 const OverloadChoice &overload,
                                                 DeclContext *useDC) {
+  // The effective type of a function declaration referenced on a base type
+  // that does not involve this constraint system depends only on the
+  // declaration, the base type, the context and how it is applied, as long as
+  // concurrency checking does not depend on the closures of this system.
+  bool memoizable =
+      overload.getKind() == OverloadChoiceKind::Decl &&
+      isa<AbstractFunctionDecl>(overload.getDecl()) &&
+      getASTContext().LangOpts.StrictConcurrencyLevel ==
+          StrictConcurrency::Complete &&
+      (!overload.getBaseType() ||
+       !overload.getBaseType()->getRecursiveProperties().isSolverAllocated());
+  if (!memoizable) {
+    bool usedLocator = false;
+    return computeEffectiveOverloadType(locator, overload, useDC, usedLocator);
+  }
+
+  auto &memo = EffectiveOverloadTypeMemo::get(getASTContext());
+  auto &recorder = getASTContext().evaluator.getDependencyRecorder();
+  EffectiveOverloadTypeMemo::Key key{
+      overload.getDecl(), overload.getBaseType().getPointer(), useDC,
+      overload.getFunctionRefInfo().getOpaqueValue()};
+  bool verify = shouldVerifySemaCaches();
+  auto found = memo.map.find(key);
+  if (found != memo.map.end() && found->second.stored && !verify) {
+    recorder.replayReferences(found->second.refs);
+    return Type(found->second.type);
+  }
+
+  // Record the references made while computing the type, unless nothing
+  // records them, in which case there is nothing to replay.
+  bool recording = recorder.isRecordingEnabled();
+  bool capturing = recording && recorder.hasActiveReferences();
+  std::vector<evaluator::DependencyRecorder::RecordedItem> refs;
+  if (capturing)
+    recorder.beginCapture(refs);
+  bool usedLocator = false;
+  Type type = computeEffectiveOverloadType(locator, overload, useDC,
+                                           usedLocator);
+  if (capturing)
+    recorder.endCapture();
+
+  if (usedLocator || (recording && !capturing) ||
+      (type && type->getRecursiveProperties().isSolverAllocated()))
+    return type;
+
+  // Computing the type can type-check other code and add entries, so look
+  // the entry up again.
+  found = memo.map.find(key);
+  if (found == memo.map.end()) {
+    memo.map[key];
+    return type;
+  }
+  if (found->second.stored) {
+    if (verify &&
+        (found->second.type != type.getPointer() ||
+         !std::equal(found->second.refs.begin(), found->second.refs.end(),
+                     refs.begin(), refs.end(),
+                     [](const evaluator::DependencyRecorder::RecordedItem &a,
+                        const evaluator::DependencyRecorder::RecordedItem &b) {
+                       return a.isSameAs(b);
+                     }))) {
+      llvm::errs() << "effective overload type memo mismatch for ";
+      overload.getDecl()->dumpRef(llvm::errs());
+      llvm::errs() << " (type " << (found->second.type == type.getPointer() ? "same" : "differs") << ", "
+                   << found->second.refs.size() << " vs " << refs.size() << " references)\n";
+      if (found->second.type != type.getPointer()) {
+        Type(found->second.type).dump(llvm::errs());
+        type.dump(llvm::errs());
+      }
+      abort();
+    }
+    return type;
+  }
+  found->second.type = type.getPointer();
+  found->second.refs = std::move(refs);
+  found->second.stored = true;
+  return type;
+}
+
+Type ConstraintSystem::computeEffectiveOverloadType(
+    ConstraintLocator *locator, const OverloadChoice &overload,
+    DeclContext *useDC, bool &usedLocator) {
   switch (overload.getKind()) {
   case OverloadChoiceKind::Decl:
     // Declaration choices are handled below.
@@ -2262,6 +2385,7 @@ Type ConstraintSystem::getEffectiveOverloadType(ConstraintLocator *locator,
   // to handle it.
   if (decl->getDeclContext()->isTypeContext()) {
     auto withDynamicSelfResultReplaced = [&](Type type) {
+      usedLocator = true;
       auto baseObjectType = overload.getBaseType()
           ->getRValueType()
           ->getMetatypeInstanceType()

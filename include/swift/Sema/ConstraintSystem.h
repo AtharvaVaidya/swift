@@ -3001,6 +3001,16 @@ public:
                                 const OverloadChoice &overload,
                                 DeclContext *useDC);
 
+private:
+  /// Computes getEffectiveOverloadType() without consulting the memo of
+  /// results that do not depend on the constraint system. Sets
+  /// \p usedLocator if the result depends on \p locator.
+  Type computeEffectiveOverloadType(ConstraintLocator *locator,
+                                    const OverloadChoice &overload,
+                                    DeclContext *useDC, bool &usedLocator);
+
+public:
+
   /// Add a new overload set to the list of unresolved overload
   /// sets.
   void addOverloadSet(Type boundType, ArrayRef<OverloadChoice> choices,
