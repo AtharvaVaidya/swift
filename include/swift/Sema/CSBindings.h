@@ -555,6 +555,29 @@ public:
   /// that could become valid bindings in the future.
   bool involvesTypeVariables() const;
 
+  /// Whether this is a generic parameter whose type is already known from
+  /// an argument and which only waits on the parameters of a closure that
+  /// has been opened.
+  ///
+  /// Such a parameter has a single binding of concrete type, and the only
+  /// unresolved type variables next to it are parameters of the closure,
+  /// which take their types from it and cannot supply any. Binding it before
+  /// attempting a disjunction gives the closure parameters their types, so an
+  /// overloaded reference in the closure body that depends on them is checked
+  /// against known types, instead of being explored blindly together with
+  /// everything else that remains to be solved.
+  bool isGenericParameterKnownFromArgument() const;
+
+  /// Whether this is the element type of an array literal, known from one
+  /// of the elements to be a struct or an enum.
+  ///
+  /// The other elements have to convert to that type, to its optional or to
+  /// an existential, so attempting it first usually settles the literal and
+  /// lets each element be solved on its own. Otherwise every overloaded
+  /// reference in one element is explored once per combination of choices
+  /// made in all the others.
+  bool isArrayElementKnownFromElement() const;
+
   /// Whether the bindings represent (potentially) incomplete set,
   /// there is no way to say with absolute certainty if that's the
   /// case, but that could happen when certain constraints like

@@ -256,14 +256,40 @@ bool SplitterStep::mergePartialSolutions() const {
   return anySolutions;
 }
 
+/// Find a type variable whose type is already known well enough to bind it
+/// before attempting a disjunction, if there is one. Only used when not
+/// attempting fixes.
+static const inference::BindingSet *
+findBindingsKnownBeforeDisjunction(ConstraintSystem &cs) {
+  if (cs.shouldAttemptFixes() || cs.isForCodeCompletion())
+    return nullptr;
+
+  auto &cg = cs.getConstraintGraph();
+  for (auto *typeVar : cs.getTypeVariables()) {
+    auto &impl = typeVar->getImpl();
+    if (impl.hasRepresentativeOrFixed() || !impl.getGenericParameter())
+      continue;
+    auto &node = cg[typeVar];
+    if (!node.hasBindingSet())
+      continue;
+    auto &bindings = node.getBindingSet();
+    if (bindings.isGenericParameterKnownFromArgument() ||
+        bindings.isArrayElementKnownFromElement())
+      return &bindings;
+  }
+  return nullptr;
+}
+
 StepResult ComponentStep::take(bool prevFailed) {
   // One of the previous components created by "split"
   // failed, it means that we can't solve this component.
   if (prevFailed || CS.isTooComplex(Solutions) || CS.worseThanBestSolution())
     return done(/*isSuccess=*/false);
 
-  // Setup active scope, only if previous component didn't fail.
-  setupScope();
+  // Setup active scope, only if previous component didn't fail, and only
+  // once: the step is taken again after a known binding failed.
+  if (!SkipKnownBindings)
+    setupScope();
 
   auto attemptBinding = [&](const inference::BindingSet &bindingSet) {
     if (bindingSet.getNumExactBindings() == 1)
@@ -304,6 +330,14 @@ StepResult ComponentStep::take(bool prevFailed) {
   if (disjunction &&
       (!bestBindings ||
        !bestBindings->favoredOverDisjunction(disjunction->first))) {
+    // A type variable whose type is already known is attempted first. If
+    // that does not lead to a solution, this step is taken again without it.
+    if (!SkipKnownBindings) {
+      if (auto *known = findBindingsKnownBeforeDisjunction(CS)) {
+        AttemptedKnownBindings = true;
+        return attemptBinding(*known);
+      }
+    }
     return attemptDisjunction(*disjunction);
   }
 

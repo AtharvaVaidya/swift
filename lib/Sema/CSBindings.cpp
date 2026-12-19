@@ -2294,6 +2294,86 @@ bool BindingSet::favoredOverDisjunction(Constraint *disjunction) const {
   return !involvesTypeVariables();
 }
 
+bool BindingSet::isGenericParameterKnownFromArgument() const {
+  auto &impl = TypeVar->getImpl();
+  if (!impl.getGenericParameter() || impl.canBindToPack())
+    return false;
+
+  if (!isViable() || isHole() || isDelayed())
+    return false;
+
+  if (Bindings.size() != 1 || !Defaults.empty() ||
+      !Literals.empty())
+    return false;
+
+  const auto &binding = Bindings.front();
+  if (binding.Kind == AllowedBindingKind::Subtypes)
+    return false;
+
+  // The type has to come straight from an argument of a call, and not, for
+  // example, from the result of another closure.
+  auto *source = binding.getLocator();
+  if (!source || !source->isLastElement<LocatorPathElt::ApplyArgToParam>())
+    return false;
+
+  auto type = binding.BindingType;
+  if (type->hasTypeVariable() || type->hasPlaceholder() ||
+      type->hasError() || type->hasUnboundGenericType() ||
+      type->hasLValueType() || type->is<InOutType>())
+    return false;
+
+  bool hasClosureParameter = false;
+  for (auto *adjacent : AdjacentVars) {
+    if (adjacent->getImpl().getFixedType(/*record=*/nullptr))
+      continue;
+    if (!adjacent->getImpl().isClosureParameterType())
+      return false;
+    hasClosureParameter = true;
+  }
+  return hasClosureParameter;
+}
+
+bool BindingSet::isArrayElementKnownFromElement() const {
+  auto &impl = TypeVar->getImpl();
+  if (!impl.getGenericParameter() || impl.canBindToPack())
+    return false;
+
+  auto *locator = impl.getLocator();
+  if (!locator || !isExpr<ArrayExpr>(locator->getAnchor()))
+    return false;
+
+  if (isHole() || Bindings.size() != 1 || !Literals.empty())
+    return false;
+
+  // An element type can default to 'Any', nothing else.
+  for (auto *constraint : Defaults) {
+    if (constraint->getKind() != ConstraintKind::Defaultable)
+      return false;
+  }
+
+  const auto &binding = Bindings.front();
+  if (binding.Kind == AllowedBindingKind::Subtypes)
+    return false;
+
+  auto type = binding.BindingType;
+  if (type->hasTypeVariable() || type->hasPlaceholder() ||
+      type->hasError() || type->hasUnboundGenericType() ||
+      type->hasLValueType() || type->is<InOutType>())
+    return false;
+
+  if (type->getOptionalObjectType())
+    return false;
+
+  auto *nominal = type->getAnyNominal();
+  if (!nominal || !(isa<StructDecl>(nominal) || isa<EnumDecl>(nominal)))
+    return false;
+  if (type->isExistentialType())
+    return false;
+
+  // Only worth it when other elements are still unresolved.
+  return involvesTypeVariables();
+}
+
 bool BindingSet::favoredOverConjunction(Constraint *conjunction) const {
   if (CS.shouldAttemptFixes() && isHole()) {
     if (forClosureResult() || forGenericParameter())

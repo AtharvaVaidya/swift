@@ -332,6 +332,13 @@ class ComponentStep final : public SolverStep {
   /// with it, which makes it disconnected in the graph.
   Constraint *OrphanedConstraint = nullptr;
 
+  /// Whether the step in progress attempts a type variable binding ahead of
+  /// a disjunction because its type is already known.
+  bool AttemptedKnownBindings = false;
+
+  /// Whether such a binding failed, so the usual order is followed.
+  bool SkipKnownBindings = false;
+
 public:
   /// Create a single component step.
   ComponentStep(ConstraintSystem &cs, unsigned index,
@@ -384,7 +391,19 @@ public:
 
   StepResult take(bool prevFailed) override;
 
-  StepResult resume(bool prevFailed) override { return finalize(!prevFailed); }
+  StepResult resume(bool prevFailed) override {
+    // A binding attempted ahead of a disjunction did not lead to a solution:
+    // take this step again in the usual order.
+    if (AttemptedKnownBindings) {
+      AttemptedKnownBindings = false;
+      if (prevFailed && !CS.isTooComplex(Solutions) &&
+          !CS.worseThanBestSolution()) {
+        SkipKnownBindings = true;
+        return take(/*prevFailed=*/false);
+      }
+    }
+    return finalize(!prevFailed);
+  }
 
   void print(llvm::raw_ostream &Out) override {
     Out << "ComponentStep with at #" << Index << '\n';
