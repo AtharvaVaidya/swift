@@ -48,7 +48,7 @@ STATISTIC(NumLazyIterableDeclContexts,
 STATISTIC(NumUnloadedLazyIterableDeclContexts,
           "# of serialized iterable declaration contexts never loaded");
 
-ASTContext &DeclContext::getASTContext() const {
+ASTContext &DeclContext::getASTContextSlow() const {
   return getParentModule()->getASTContext();
 }
 

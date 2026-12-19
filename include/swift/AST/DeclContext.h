@@ -265,9 +265,27 @@ class alignas(1 << DeclContextAlignInBits) DeclContext
 
   llvm::PointerIntPair<DeclContext*, 3, ASTHierarchy> ParentAndKind;
 
+  /// The ASTContext of this context, taken from its parent so that
+  /// getASTContext() does not have to walk up to the module. Null if the
+  /// parent did not know it either, in which case getASTContext() walks.
+  ASTContext *CachedASTContext;
+
   /// Change the parent of this context.  This should only be used
   /// very carefully.
-  void setParent(DeclContext *parent) { ParentAndKind.setPointer(parent); }
+  void setParent(DeclContext *parent) {
+    ParentAndKind.setPointer(parent);
+    if (!CachedASTContext && parent)
+      CachedASTContext = parent->CachedASTContext;
+  }
+
+  /// Walks up to the enclosing module to find the ASTContext.
+  ASTContext &getASTContextSlow() const;
+
+protected:
+  /// Set the ASTContext of a context that has no parent to take it from.
+  void setASTContext(ASTContext &ctx) { CachedASTContext = &ctx; }
+
+private:
   friend class Initializer; // uses setParent
   friend class AutoClosureExpr; // uses setParent
   friend class AbstractClosureExpr; // uses setParent
@@ -321,7 +339,8 @@ public:
   }
 
   DeclContext(DeclContextKind Kind, DeclContext *Parent)
-      : ParentAndKind(Parent, getASTHierarchyFromKind(Kind)) {
+      : ParentAndKind(Parent, getASTHierarchyFromKind(Kind)),
+        CachedASTContext(Parent ? Parent->CachedASTContext : nullptr) {
     // if Module kind, it may (or may not) have Package as its parent
     if (Kind != DeclContextKind::Package && Kind != DeclContextKind::Module)
       assert(Parent != nullptr && "DeclContext must have a parent context");
@@ -713,10 +732,13 @@ public:
   /// Returns true if the parent module of \p decl is imported by this context.
   bool isDeclImported(const Decl *decl) const;
 
-  /// Return the ASTContext for a specified DeclContext by
-  /// walking up to the enclosing module and returning its ASTContext.
+  /// Return the ASTContext for a specified DeclContext.
   LLVM_READONLY
-  ASTContext &getASTContext() const;
+  ASTContext &getASTContext() const {
+    if (LLVM_LIKELY(CachedASTContext != nullptr))
+      return *CachedASTContext;
+    return getASTContextSlow();
+  }
 
   /// Retrieves a list of separately imported overlays which are shadowing
   /// \p declaring. If any \p overlays are returned, qualified lookups into

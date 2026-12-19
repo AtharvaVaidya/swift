@@ -757,6 +757,7 @@ ModuleDecl::ModuleDecl(Identifier name, ASTContext &ctx,
     : DeclContext(DeclContextKind::Module, nullptr),
       TypeDecl(DeclKind::Module, &ctx, name, SourceLoc(), {}),
       ImportInfo(importInfo) {
+  setASTContext(ctx);
 
   ctx.addDestructorCleanup(*this);
   setImplicit();
