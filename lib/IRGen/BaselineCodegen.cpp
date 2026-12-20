@@ -2073,16 +2073,26 @@ static std::string merge(const std::string &ab, const std::string &bb, std::stri
   bool hasSym = false, hasDy = false; // replaced by our own
   (void)hasSym; (void)hasDy;
   uint32_t sizeofcmds = segCmd + other + 24 + 80;
-  uint64_t off = 32 + sizeofcmds;
+  // Section contents sit at <start of data> + <section address>, as LLVM's own Mach-O writer lays
+  // them out, so the segment's file size can never exceed its memory size. Packing each section at
+  // the next aligned file offset let alignment padding grow the file range past the address range
+  // (filesize > vmsize: llvm-object and nm reject the object as malformed; ld64 accepted it).
+  const uint64_t fstart = 32 + sizeofcmds;
   std::vector<uint64_t> soff(S.size());
-  uint64_t fstart = 0, fend = 0; bool first = true;
+  uint64_t fend = fstart;
   for (size_t i = 0; i < S.size(); i++) {
     if (isZerofill(S[i].flags)) { soff[i] = 0; continue; }
-    uint64_t al = 1ull << S[i].align;
-    off = (off + al - 1) & ~(al - 1);
-    soff[i] = off; if (first) { fstart = off; first = false; } off += S[i].size; fend = off;
+    soff[i] = fstart + S[i].addr;
+    if (soff[i] > UINT32_MAX - S[i].size) { err = "object too large"; return ""; }
+    fend = std::max(fend, soff[i] + S[i].size);
   }
-  off = (off + 7) & ~7ull;
+  { // every section with contents must own its bytes
+    std::vector<std::pair<uint64_t, uint64_t>> rs;
+    for (size_t i = 0; i < S.size(); i++) if (!isZerofill(S[i].flags) && S[i].size) rs.push_back({S[i].addr, S[i].addr + S[i].size});
+    std::sort(rs.begin(), rs.end());
+    for (size_t i = 1; i < rs.size(); i++) if (rs[i].first < rs[i - 1].second) { err = "overlapping sections"; return ""; }
+  }
+  uint64_t off = (fend + 7) & ~7ull;
   std::vector<uint64_t> roff(S.size());
   for (size_t i = 0; i < S.size(); i++) { roff[i] = S[i].rel.empty() ? 0 : off; off += S[i].rel.size() * 8; }
   std::vector<uint64_t> boff;
